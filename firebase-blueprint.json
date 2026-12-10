@@ -1,0 +1,137 @@
+{
+  "entities": {
+    "Folder": {
+      "title": "Folder",
+      "description": "A user-owned folder used to organize saved photos and videos.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this folder."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Display name of the folder."
+        },
+        "color": {
+          "type": "string",
+          "enum": ["violet", "pink", "amber", "emerald", "sky", "rose"],
+          "description": "Accent dot color identifier for the folder."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": ["ownerId", "name", "color", "createdAt", "updatedAt"]
+    },
+    "MediaEntry": {
+      "title": "MediaEntry",
+      "description": "A saved photo or video memory with metadata, folder link, favorite status, and trash flag.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this memory."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display title for the photo or video."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "Optional personal note or caption."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["photo", "video"],
+          "description": "Kind of saved media."
+        },
+        "mediaUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Path or URL where the uploaded photo or video file is hosted."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 80,
+          "description": "MIME type of the media file."
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "File size in bytes."
+        },
+        "folderId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional folder ID or empty string when unsorted."
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Whether the user marked this entry as a favorite."
+        },
+        "isTrashed": {
+          "type": "boolean",
+          "description": "Whether the entry is currently in Trash."
+        },
+        "capturedDate": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Calendar date of the memory in YYYY-MM-DD format."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "note",
+        "mediaType",
+        "mediaUrl",
+        "mimeType",
+        "fileSize",
+        "folderId",
+        "isFavorite",
+        "isTrashed",
+        "capturedDate",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/Folder" },
+      "description": "User-owned folders organizing saved photos and videos."
+    },
+    "/entries/{entryId}": {
+      "schema": { "$ref": "#/entities/MediaEntry" },
+      "description": "Saved photo and video memories owned by individual users."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "My Saves",
+  "description": "Your safe, sorted memories — a modern personal vault to save, organize, search, and revisit photos and videos across folders and collections.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

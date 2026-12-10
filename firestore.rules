@@ -1,0 +1,132 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidColor(color) {
+      return color in ['violet', 'pink', 'amber', 'emerald', 'sky', 'rose'];
+    }
+
+    function isValidFolder(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'color', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'color', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.color is string && isValidColor(data.color)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaEntry(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'note', 'mediaType', 'mediaUrl', 'mimeType',
+          'fileSize', 'folderId', 'isFavorite', 'isTrashed', 'capturedDate',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'note', 'mediaType', 'mediaUrl', 'mimeType',
+          'fileSize', 'folderId', 'isFavorite', 'isTrashed', 'capturedDate',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.note is string && data.note.size() <= 600
+        && data.mediaType is string && data.mediaType in ['photo', 'video']
+        && data.mediaUrl is string && data.mediaUrl.size() >= 1 && data.mediaUrl.size() <= 500
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 80
+        && data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 262144000
+        && data.folderId is string && data.folderId.size() <= 128
+        && (data.folderId == '' || isValidId(data.folderId))
+        && data.isFavorite is bool
+        && data.isTrashed is bool
+        && data.capturedDate is string && data.capturedDate.size() == 10 && data.capturedDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function ownsFolder(folderId) {
+      return folderId == ''
+        || (
+          exists(/databases/$(database)/documents/folders/$(folderId))
+          && get(/databases/$(database)/documents/folders/$(folderId)).data.ownerId == request.auth.uid
+        );
+    }
+
+    match /folders/{folderId} {
+      allow get: if isSignedIn() && isValidId(folderId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(folderId)
+        && isValidFolder(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(folderId)
+        && existing().ownerId == request.auth.uid
+        && isValidFolder(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['color', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'color', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(folderId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /entries/{entryId} {
+      allow get: if isSignedIn() && isValidId(entryId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidMediaEntry(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsFolder(incoming().folderId);
+      allow update: if isVerifiedUser()
+        && isValidId(entryId)
+        && existing().ownerId == request.auth.uid
+        && isValidMediaEntry(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['isFavorite', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isTrashed', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'updatedAt']) && ownsFolder(incoming().folderId) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'note', 'capturedDate', 'folderId', 'updatedAt']) && ownsFolder(incoming().folderId) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['mediaUrl', 'mimeType', 'fileSize', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(entryId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
