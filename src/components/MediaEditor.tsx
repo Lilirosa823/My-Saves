@@ -5,6 +5,7 @@ import {
   Copy,
   Crop,
   FlipHorizontal,
+  Image as ImageIcon,
   MoreVertical,
   Plus,
   RotateCw,
@@ -14,17 +15,26 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useResolvedMediaUrl } from '../hooks/useResolvedMediaUrl';
 import type { MediaEntry } from '../types/vault';
 import {
+  buildPastedFile,
+  dataUrlToFile,
+  extractImageSrcFromHtml,
+  extractMediaFileFromClipboardData,
+} from '../utils/clipboard';
+import {
   addCustomColorToList,
   buildCssFilterString,
+  buildImageGlowFilter,
   buildTextGlowShadow,
   clampBoxWidth,
   clampFontSize,
+  clampImageWidthPercent,
   clampPositionPercent,
   computeCropRect,
+  computeExportImageOverlayRect,
   computeExportTextLayout,
   createInitialEditState,
   CROP_ASPECTS,
@@ -45,6 +55,8 @@ import {
   type EditorTab,
   type MediaEditState,
 } from '../utils/editor';
+import { fileToDataUrl } from '../utils/localMediaStore';
+import { resolveMediaFileMimeAsync } from '../utils/upload';
 
 interface MediaEditorProps {
   entry: MediaEntry;
@@ -109,6 +121,47 @@ async function renderEditedImageToBlob(
   const drawH = sh * scale;
   ctx.drawImage(img, sx, sy, sw, sh, -drawW / 2, -drawH / 2, drawW, drawH);
   ctx.restore();
+
+  // Render pasted transparent image overlay 1:1 with preview
+  if (edit.imageOverlay?.dataUrl) {
+    const overlayImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not load pasted overlay image.'));
+      el.src = edit.imageOverlay!.dataUrl;
+    });
+
+    const rect = computeExportImageOverlayRect({
+      xPercent: edit.imageOverlay.xPercent,
+      yPercent: edit.imageOverlay.yPercent,
+      widthPercent: edit.imageOverlay.widthPercent,
+      naturalWidth: overlayImg.naturalWidth || edit.imageOverlay.naturalWidth,
+      naturalHeight: overlayImg.naturalHeight || edit.imageOverlay.naturalHeight,
+      outW,
+      outH,
+    });
+
+    ctx.save();
+    if (edit.imageOverlay.hasGlow) {
+      const glowHex = edit.imageOverlay.glowColor || '#22d3ee';
+      const refW = previewSize?.width && previewSize.width > 0 ? previewSize.width : 560;
+      const refH = previewSize?.height && previewSize.height > 0 ? previewSize.height : 560;
+      const displayScale = Math.min(outW / refW, outH / refH);
+      // Two soft shadow passes match CSS drop-shadow silhouette glow cleanly
+      ctx.shadowColor = hexToRgba(glowHex, 0.78);
+      ctx.shadowBlur = Math.max(8, Math.round(22 * displayScale));
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.drawImage(overlayImg, rect.x, rect.y, rect.width, rect.height);
+
+      ctx.shadowColor = hexToRgba(glowHex, 0.95);
+      ctx.shadowBlur = Math.max(4, Math.round(10 * displayScale));
+      ctx.drawImage(overlayImg, rect.x, rect.y, rect.width, rect.height);
+    } else {
+      ctx.drawImage(overlayImg, rect.x, rect.y, rect.width, rect.height);
+    }
+    ctx.restore();
+  }
 
   // Render Text Overlay 1:1 with the live editor preview box
   const overlayText = edit.textOverlay.text.trim();
@@ -257,22 +310,44 @@ export function MediaEditor({
         side: 'left' | 'right';
         startX: number;
         origWidthPercent: number;
+      }
+    | {
+        kind: 'move-image';
+        startX: number;
+        startY: number;
+        origX: number;
+        origY: number;
+      }
+    | {
+        kind: 'corner-image';
+        corner: 'tl' | 'tr' | 'bl' | 'br';
+        startX: number;
+        startY: number;
+        origWidthPercent: number;
+      }
+    | {
+        kind: 'side-image';
+        side: 'left' | 'right';
+        startX: number;
+        origWidthPercent: number;
       };
 
   const [isMoreOpen, setIsMoreOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isTextSelected, setIsTextSelected] = useState(true);
+  const [activeOverlay, setActiveOverlay] = useState<'text' | 'image' | null>('text');
   const [dragSession, setDragSession] = useState<DragSession | null>(null);
   const [glowColors, setGlowColors] = useState<string[]>(() => [...GLOW_COLORS]);
   const [textColors, setTextColors] = useState<string[]>(() => [...TEXT_COLORS]);
   const [colorPickerTarget, setColorPickerTarget] = useState<
-    'glow' | 'text' | null
+    'glow' | 'image-glow' | 'text' | null
   >(null);
   const [pickerHex, setPickerHex] = useState('#22c55e');
   const previewRef = useRef<HTMLDivElement | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const isTextSelected = activeOverlay === 'text';
+  const isImageSelected = activeOverlay === 'image';
 
   useEffect(() => {
     if (!isMoreOpen) return;
@@ -302,6 +377,209 @@ export function MediaEditor({
       ...prev,
       textOverlay: { ...prev.textOverlay, ...patch },
     }));
+  };
+
+  const updateImageOverlay = (
+    patch: Partial<NonNullable<MediaEditState['imageOverlay']>>
+  ) => {
+    setEditState((prev) =>
+      prev.imageOverlay
+        ? { ...prev, imageOverlay: { ...prev.imageOverlay, ...patch } }
+        : prev
+    );
+  };
+
+  const clearImageOverlay = useCallback(() => {
+    setEditState((prev) => ({ ...prev, imageOverlay: null }));
+    setColorPickerTarget((prev) => (prev === 'image-glow' ? null : prev));
+    setActiveOverlay((prev) => (prev === 'image' ? 'text' : prev));
+  }, []);
+
+  const attachOverlayImageFromDataUrl = useCallback(async (dataUrl: string) => {
+    try {
+      const dims = await new Promise<{ width: number; height: number }>(
+        (resolve, reject) => {
+          const el = new Image();
+          el.onload = () =>
+            resolve({
+              width: el.naturalWidth || 200,
+              height: el.naturalHeight || 200,
+            });
+          el.onerror = () => reject(new Error('Could not decode pasted image.'));
+          el.src = dataUrl;
+        }
+      );
+
+      setEditState((prev) => ({
+        ...prev,
+        imageOverlay: {
+          dataUrl,
+          xPercent: 50,
+          yPercent: 50,
+          widthPercent: clampImageWidthPercent(20),
+          naturalWidth: dims.width,
+          naturalHeight: dims.height,
+          hasGlow: false,
+          glowColor: prev.textOverlay.glowColor || '#ffffff',
+        },
+      }));
+      setActiveTab('text');
+      setActiveOverlay('image');
+      setError(null);
+    } catch {
+      setError('Could not load the pasted image. Try copying a PNG image again.');
+    }
+  }, []);
+
+  const attachOverlayImageFile = useCallback(
+    async (rawFile: File) => {
+      const resolved = await resolveMediaFileMimeAsync(rawFile);
+      if (!resolved.type.startsWith('image/')) {
+        return false;
+      }
+      const dataUrl = await fileToDataUrl(resolved);
+      await attachOverlayImageFromDataUrl(dataUrl);
+      return true;
+    },
+    [attachOverlayImageFromDataUrl]
+  );
+
+  useEffect(() => {
+    const onEditorPaste = async (e: ClipboardEvent) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+
+      // 1) Direct clipboard image file (e.g. transparent PNG, screenshot, copied image)
+      const directFile = extractMediaFileFromClipboardData(cd);
+      if (directFile && directFile.type.startsWith('image/')) {
+        e.preventDefault();
+        e.stopPropagation();
+        await attachOverlayImageFile(directFile);
+        return;
+      }
+
+      // 2) Extensionless raw clipboard file blob detected via magic bytes
+      if (cd.files && cd.files.length > 0) {
+        const resolved = await resolveMediaFileMimeAsync(cd.files[0]);
+        if (resolved.type.startsWith('image/')) {
+          e.preventDefault();
+          e.stopPropagation();
+          await attachOverlayImageFile(resolved);
+          return;
+        }
+      }
+
+      // 3) Browser "Copy image" HTML (<img src="...">) or data URL text
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+
+      const html = cd.getData('text/html') || '';
+      const htmlImgSrc = extractImageSrcFromHtml(html);
+      if (htmlImgSrc) {
+        const decoded = dataUrlToFile(htmlImgSrc);
+        if (decoded && decoded.type.startsWith('image/')) {
+          e.preventDefault();
+          e.stopPropagation();
+          await attachOverlayImageFile(decoded);
+          return;
+        }
+        if (/^https?:\/\//i.test(htmlImgSrc) && !isTextInput) {
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            const resp = await fetch(htmlImgSrc);
+            if (!resp.ok) throw new Error('fetch failed');
+            const blob = await resp.blob();
+            if (blob.type.startsWith('image/')) {
+              const file = new File([blob], 'pasted-overlay.png', {
+                type: blob.type,
+              });
+              await attachOverlayImageFile(file);
+            }
+          } catch {
+            setError(
+              'Could not load copied web image directly. Save or copy the image itself and paste again.'
+            );
+          }
+          return;
+        }
+      }
+
+      if (!isTextInput) {
+        const plainText = (cd.getData('text/plain') || '').trim();
+        if (plainText.startsWith('data:image/')) {
+          const decoded = dataUrlToFile(plainText);
+          if (decoded) {
+            e.preventDefault();
+            e.stopPropagation();
+            await attachOverlayImageFile(decoded);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('paste', onEditorPaste, true);
+    return () => window.removeEventListener('paste', onEditorPaste, true);
+  }, [attachOverlayImageFile]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeOverlay !== 'image' || !editState.imageOverlay) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        clearImageOverlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeOverlay, editState.imageOverlay, clearImageOverlay]);
+
+  const handlePasteOverlayFromClipboardButton = async () => {
+    setIsMoreOpen(false);
+    if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const file = buildPastedFile(blob);
+            if (file) {
+              await attachOverlayImageFile(file);
+              return;
+            }
+          }
+          if (item.types.includes('text/html')) {
+            const htmlBlob = await item.getType('text/html');
+            const htmlText = await htmlBlob.text();
+            const imgSrc = extractImageSrcFromHtml(htmlText);
+            if (imgSrc) {
+              const decoded = dataUrlToFile(imgSrc);
+              if (decoded) {
+                await attachOverlayImageFile(decoded);
+                return;
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to helpful hint
+      }
+    }
+    setError('Copy a transparent PNG image first, then press Ctrl+V (or ⌘+V) to paste it onto the photo.');
   };
 
   useEffect(() => {
@@ -336,6 +614,34 @@ export function MediaEditor({
         updateTextOverlay({
           boxWidthPercent: clampBoxWidth(dragSession.origWidthPercent + deltaW),
         });
+      } else if (dragSession.kind === 'move-image') {
+        const dxPct = ((e.clientX - dragSession.startX) / previewW) * 100;
+        const dyPct = ((e.clientY - dragSession.startY) / previewH) * 100;
+        updateImageOverlay({
+          xPercent: clampPositionPercent(dragSession.origX + dxPct),
+          yPercent: clampPositionPercent(dragSession.origY + dyPct),
+        });
+      } else if (dragSession.kind === 'corner-image') {
+        const dxPct = ((e.clientX - dragSession.startX) / previewW) * 100;
+        const dyPct = ((e.clientY - dragSession.startY) / previewH) * 100;
+        const sx =
+          dragSession.corner === 'tr' || dragSession.corner === 'br' ? 1 : -1;
+        const sy =
+          dragSession.corner === 'bl' || dragSession.corner === 'br' ? 1 : -1;
+        const deltaPct = (dxPct * sx + dyPct * sy) * 0.9;
+        updateImageOverlay({
+          widthPercent: clampImageWidthPercent(
+            dragSession.origWidthPercent + deltaPct
+          ),
+        });
+      } else if (dragSession.kind === 'side-image') {
+        const dxPct = ((e.clientX - dragSession.startX) / previewW) * 100;
+        const deltaW = (dragSession.side === 'right' ? 1 : -1) * dxPct * 2;
+        updateImageOverlay({
+          widthPercent: clampImageWidthPercent(
+            dragSession.origWidthPercent + deltaW
+          ),
+        });
       }
     };
 
@@ -355,7 +661,7 @@ export function MediaEditor({
 
   const handleActivateTextTool = () => {
     setActiveTab('text');
-    setIsTextSelected(true);
+    setActiveOverlay('text');
     if (!editState.textOverlay.text.trim()) {
       updateTextOverlay({ text: 'Your paragraph\ntext' });
     }
@@ -394,12 +700,18 @@ export function MediaEditor({
     }
   };
 
-  const applyCustomColor = (target: 'glow' | 'text', rawColor: string) => {
+  const applyCustomColor = (
+    target: 'glow' | 'image-glow' | 'text',
+    rawColor: string
+  ) => {
     const normalized = normalizeHexColor(rawColor);
     if (!normalized) return;
     if (target === 'glow') {
       setGlowColors((prev) => addCustomColorToList(prev, normalized));
       updateTextOverlay({ hasGlow: true, glowColor: normalized });
+    } else if (target === 'image-glow') {
+      setGlowColors((prev) => addCustomColorToList(prev, normalized));
+      updateImageOverlay({ hasGlow: true, glowColor: normalized });
     } else {
       setTextColors((prev) => addCustomColorToList(prev, normalized));
       updateTextOverlay({ color: normalized });
@@ -493,6 +805,14 @@ export function MediaEditor({
               <button
                 role="menuitem"
                 type="button"
+                onClick={() => void handlePasteOverlayFromClipboardButton()}
+                className="w-full text-left px-4 py-2.5 hover:bg-white/10 transition-colors"
+              >
+                Paste overlay image
+              </button>
+              <button
+                role="menuitem"
+                type="button"
                 onClick={() => {
                   setEditState(createInitialEditState());
                   setIsMoreOpen(false);
@@ -561,7 +881,7 @@ export function MediaEditor({
 
       {/* Left/Center Live Media Canvas Preview */}
       <div
-        onPointerDown={() => setIsTextSelected(false)}
+        onPointerDown={() => setActiveOverlay(null)}
         className="flex-1 flex items-center justify-center px-4 pt-28 pb-4 sm:pt-16 lg:p-12 overflow-hidden"
       >
         <div
@@ -607,21 +927,168 @@ export function MediaEditor({
             )}
           </div>
 
-          {/* Center alignment hairlines while moving text */}
-          {dragSession?.kind === 'move' &&
-            Math.abs(editState.textOverlay.xPercent - 50) < 2.5 && (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-purple-400/75 z-10"
+          {/* Center alignment hairlines while moving text or image overlay */}
+          {((dragSession?.kind === 'move' &&
+            Math.abs(editState.textOverlay.xPercent - 50) < 2.5) ||
+            (dragSession?.kind === 'move-image' &&
+              editState.imageOverlay &&
+              Math.abs(editState.imageOverlay.xPercent - 50) < 2.5)) && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-purple-400/75 z-10"
+            />
+          )}
+          {((dragSession?.kind === 'move' &&
+            Math.abs(editState.textOverlay.yPercent - 50) < 2.5) ||
+            (dragSession?.kind === 'move-image' &&
+              editState.imageOverlay &&
+              Math.abs(editState.imageOverlay.yPercent - 50) < 2.5)) && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-px bg-purple-400/75 z-10"
+            />
+          )}
+
+          {/* Draggable & Resizable Transparent Pasted Image Overlay */}
+          {editState.imageOverlay && (
+            <div
+              data-testid="image-guide-box"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveOverlay('image');
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setActiveOverlay('image');
+                setDragSession({
+                  kind: 'move-image',
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: editState.imageOverlay!.xPercent,
+                  origY: editState.imageOverlay!.yPercent,
+                });
+              }}
+              style={{
+                left: `${editState.imageOverlay.xPercent}%`,
+                top: `${editState.imageOverlay.yPercent}%`,
+                width: `${editState.imageOverlay.widthPercent}%`,
+                transform: 'translate(-50%, -50%)',
+              }}
+              className={`absolute cursor-move touch-none ${
+                isImageSelected
+                  ? 'z-[21] border-[1.5px] border-purple-500'
+                  : 'z-20 border border-transparent hover:border-purple-400/50'
+              }`}
+            >
+              <img
+                src={editState.imageOverlay.dataUrl}
+                alt="Pasted overlay image"
+                draggable={false}
+                style={{
+                  filter: editState.imageOverlay.hasGlow
+                    ? buildImageGlowFilter(
+                        editState.imageOverlay.glowColor || '#22d3ee'
+                      )
+                    : 'none',
+                }}
+                className="w-full h-auto block pointer-events-none select-none"
               />
-            )}
-          {dragSession?.kind === 'move' &&
-            Math.abs(editState.textOverlay.yPercent - 50) < 2.5 && (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-px bg-purple-400/75 z-10"
-              />
-            )}
+
+              {isImageSelected && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Resize image top left"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragSession({
+                        kind: 'corner-image',
+                        corner: 'tl',
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origWidthPercent: editState.imageOverlay!.widthPercent,
+                      });
+                    }}
+                    className="absolute -top-2 -left-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nwse-resize hover:scale-110 transition-transform"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Resize image top right"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragSession({
+                        kind: 'corner-image',
+                        corner: 'tr',
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origWidthPercent: editState.imageOverlay!.widthPercent,
+                      });
+                    }}
+                    className="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nesw-resize hover:scale-110 transition-transform"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Resize image bottom left"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragSession({
+                        kind: 'corner-image',
+                        corner: 'bl',
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origWidthPercent: editState.imageOverlay!.widthPercent,
+                      });
+                    }}
+                    className="absolute -bottom-2 -left-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nesw-resize hover:scale-110 transition-transform"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Resize image bottom right"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragSession({
+                        kind: 'corner-image',
+                        corner: 'br',
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origWidthPercent: editState.imageOverlay!.widthPercent,
+                      });
+                    }}
+                    className="absolute -bottom-2 -right-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nwse-resize hover:scale-110 transition-transform"
+                  />
+
+                  <button
+                    type="button"
+                    aria-label="Adjust image width left"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragSession({
+                        kind: 'side-image',
+                        side: 'left',
+                        startX: e.clientX,
+                        origWidthPercent: editState.imageOverlay!.widthPercent,
+                      });
+                    }}
+                    className="absolute -left-1.5 top-1/2 -translate-y-1/2 w-2.5 h-6 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ew-resize hover:scale-110 transition-transform"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Adjust image width right"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragSession({
+                        kind: 'side-image',
+                        side: 'right',
+                        startX: e.clientX,
+                        origWidthPercent: editState.imageOverlay!.widthPercent,
+                      });
+                    }}
+                    className="absolute -right-1.5 top-1/2 -translate-y-1/2 w-2.5 h-6 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ew-resize hover:scale-110 transition-transform"
+                  />
+                </>
+              )}
+            </div>
+          )}
 
           {/* Draggable & Resizable Text Overlay with Purple Bounding Guide Box */}
           {editState.textOverlay.text.trim() && (
@@ -629,11 +1096,11 @@ export function MediaEditor({
               data-testid="text-guide-box"
               onClick={(e) => {
                 e.stopPropagation();
-                setIsTextSelected(true);
+                setActiveOverlay('text');
               }}
               onPointerDown={(e) => {
                 e.stopPropagation();
-                setIsTextSelected(true);
+                setActiveOverlay('text');
                 setDragSession({
                   kind: 'move',
                   startX: e.clientX,
@@ -648,10 +1115,10 @@ export function MediaEditor({
                 width: `${editState.textOverlay.boxWidthPercent}%`,
                 transform: 'translate(-50%, -50%)',
               }}
-              className={`absolute z-20 cursor-move touch-none ${
+              className={`absolute cursor-move touch-none ${
                 isTextSelected
-                  ? 'border-[1.5px] border-purple-500'
-                  : 'border border-transparent hover:border-purple-400/50'
+                  ? 'z-[21] border-[1.5px] border-purple-500'
+                  : 'z-20 border border-transparent hover:border-purple-400/50'
               }`}
             >
               {/* Text content */}
@@ -972,23 +1439,171 @@ export function MediaEditor({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() =>
-                  updateTextOverlay({
-                    hasBackground: !editState.textOverlay.hasBackground,
-                  })
-                }
-                aria-pressed={editState.textOverlay.hasBackground}
-                className={`${BLUE_PILL_BASE} px-5 h-10 gap-2.5 text-sm font-medium min-w-[195px] justify-start ${
-                  editState.textOverlay.hasBackground
-                    ? 'border-white ring-2 ring-sky-300/60'
-                    : 'border-white/25'
-                }`}
-              >
-                <Copy className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Text Background</span>
-              </button>
+              <div className="w-full space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateTextOverlay({
+                        hasBackground: !editState.textOverlay.hasBackground,
+                      })
+                    }
+                    aria-pressed={editState.textOverlay.hasBackground}
+                    className={`${BLUE_PILL_BASE} px-4 h-10 gap-2 text-xs sm:text-sm font-medium whitespace-nowrap justify-start ${
+                      editState.imageOverlay ? '' : 'min-w-[195px]'
+                    } ${
+                      editState.textOverlay.hasBackground
+                        ? 'border-white ring-2 ring-sky-300/60'
+                        : 'border-white/25'
+                    }`}
+                  >
+                    <Copy className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Text Background</span>
+                  </button>
+
+                  {editState.imageOverlay && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveOverlay('image');
+                        updateImageOverlay({
+                          hasGlow: !editState.imageOverlay!.hasGlow,
+                        });
+                      }}
+                      aria-pressed={editState.imageOverlay.hasGlow}
+                      className={`${BLUE_PILL_BASE} px-4 h-10 gap-2 text-xs sm:text-sm font-medium whitespace-nowrap justify-start ${
+                        editState.imageOverlay.hasGlow
+                          ? 'border-white ring-2 ring-sky-300/60'
+                          : 'border-white/25'
+                      }`}
+                    >
+                      <span className="relative inline-flex items-center justify-center shrink-0">
+                        <ImageIcon className="w-4 h-4" aria-hidden="true" />
+                        <Sparkles
+                          className="w-2.5 h-2.5 absolute -top-1 -right-1 text-white"
+                          aria-hidden="true"
+                        />
+                      </span>
+                      <span>Glow Image</span>
+                    </button>
+                  )}
+                </div>
+
+                {editState.imageOverlay && editState.imageOverlay.hasGlow && (
+                  <div className="space-y-2 pt-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-purple-200/75">
+                        Image glow color
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Image glow color swatches"
+                        className="flex flex-wrap items-center gap-1.5"
+                      >
+                        {glowColors.map((hex) => {
+                          const isActiveImgGlow =
+                            editState.imageOverlay!.glowColor.toLowerCase() ===
+                            hex.toLowerCase();
+                          return (
+                            <button
+                              key={hex}
+                              type="button"
+                              onClick={() =>
+                                updateImageOverlay({
+                                  hasGlow: true,
+                                  glowColor: hex,
+                                })
+                              }
+                              aria-label={`Image glow color ${hex}`}
+                              aria-pressed={isActiveImgGlow}
+                              style={{ backgroundColor: hex }}
+                              className={`w-5 h-5 rounded-full border flex items-center justify-center transition-transform hover:scale-110 ${
+                                isActiveImgGlow
+                                  ? 'border-white ring-2 ring-sky-300 scale-110'
+                                  : 'border-white/30'
+                              }`}
+                            >
+                              {isActiveImgGlow && (
+                                <Check
+                                  className={`w-3 h-3 ${
+                                    hex === '#ffffff' ||
+                                    hex === '#fde047' ||
+                                    hex === '#22d3ee'
+                                      ? 'text-slate-900'
+                                      : 'text-white'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPickerHex(
+                              editState.imageOverlay!.glowColor || '#22c55e'
+                            );
+                            setColorPickerTarget((prev) =>
+                              prev === 'image-glow' ? null : 'image-glow'
+                            );
+                          }}
+                          aria-label="Add custom image glow color"
+                          aria-expanded={colorPickerTarget === 'image-glow'}
+                          className={`${BLUE_PILL_BASE} border-white/30 w-6 h-6`}
+                        >
+                          <Plus className="w-3 h-3 stroke-[2.5]" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {colorPickerTarget === 'image-glow' && (
+                      <div
+                        role="region"
+                        aria-label="Custom image glow color picker"
+                        className="rounded-xl bg-[#191426] border border-white/15 p-3 space-y-2.5 shadow-xl"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-purple-100/90">
+                            Pick image glow
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="color"
+                              aria-label="Custom image glow color input"
+                              value={pickerHex}
+                              onChange={(e) => setPickerHex(e.target.value)}
+                              className="w-8 h-7 rounded cursor-pointer bg-transparent border-0"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                applyCustomColor('image-glow', pickerHex)
+                              }
+                              className="px-3 py-1 rounded-full bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+                            >
+                              Add Glow
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {EXTRA_COLOR_SUGGESTIONS.map((hex) => (
+                            <button
+                              key={hex}
+                              type="button"
+                              onClick={() => applyCustomColor('image-glow', hex)}
+                              aria-label={`Quick add image glow color ${hex}`}
+                              style={{ backgroundColor: hex }}
+                              className="w-5 h-5 rounded-full border border-white/30 hover:scale-110 transition-transform"
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Live Overlay Input, Font Picker & Color Controls */}
@@ -1007,7 +1622,7 @@ export function MediaEditor({
                         fontId: e.target.value as EditorFontId,
                       })
                     }
-                    className="bg-transparent text-purple-100 font-medium focus:outline-none focus:ring-1 focus:ring-blue-400 rounded px-1 py-0.5 cursor-pointer truncate max-w-[175px]"
+                    className="bg-transparent text-purple-100 font-medium focus:outline-none focus:ring-1 focus:ring-blue-400 rounded px-1 py-0.5 cursor-pointer truncate max-w-[160px]"
                   >
                     {EDITOR_FONTS.map((font) => (
                       <option
@@ -1021,15 +1636,26 @@ export function MediaEditor({
                   </select>
                 </div>
 
-                {editState.textOverlay.text.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => updateTextOverlay({ text: '' })}
-                    className="text-rose-300 hover:text-rose-200 underline underline-offset-2 shrink-0"
-                  >
-                    Clear text
-                  </button>
-                )}
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {editState.imageOverlay && (
+                    <button
+                      type="button"
+                      onClick={clearImageOverlay}
+                      className="text-sky-300 hover:text-sky-200 underline underline-offset-2 shrink-0"
+                    >
+                      Clear image
+                    </button>
+                  )}
+                  {editState.textOverlay.text.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => updateTextOverlay({ text: '' })}
+                      className="text-rose-300 hover:text-rose-200 underline underline-offset-2 shrink-0"
+                    >
+                      Clear text
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -1050,7 +1676,7 @@ export function MediaEditor({
                   }}
                   value={editState.textOverlay.text}
                   onChange={(e) => {
-                    setIsTextSelected(true);
+                    setActiveOverlay('text');
                     updateTextOverlay({ text: e.target.value });
                   }}
                   placeholder={
@@ -1074,7 +1700,7 @@ export function MediaEditor({
                   max={96}
                   value={editState.textOverlay.fontSize}
                   onChange={(e) => {
-                    setIsTextSelected(true);
+                    setActiveOverlay('text');
                     updateTextOverlay({
                       fontSize: clampFontSize(Number(e.target.value)),
                     });

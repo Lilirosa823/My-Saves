@@ -33,6 +33,17 @@ export interface TextOverlayState {
   boxWidthPercent: number;
 }
 
+export interface ImageOverlayState {
+  dataUrl: string;
+  xPercent: number;
+  yPercent: number;
+  widthPercent: number;
+  naturalWidth: number;
+  naturalHeight: number;
+  hasGlow: boolean;
+  glowColor: string;
+}
+
 export interface MediaEditState {
   zoom: number;
   rotationDeg: number;
@@ -42,6 +53,7 @@ export interface MediaEditState {
   contrast: number; // 100 = normal
   cropAspect: CropAspectPreset;
   textOverlay: TextOverlayState;
+  imageOverlay: ImageOverlayState | null;
 }
 
 export const EDITOR_FONTS: ReadonlyArray<{
@@ -167,6 +179,7 @@ export function createInitialEditState(): MediaEditState {
       fontSize: 34,
       boxWidthPercent: 68,
     },
+    imageOverlay: null,
   };
 }
 
@@ -199,6 +212,12 @@ export function buildTextGlowShadow(glowColor: string): string {
   )}`;
 }
 
+export function buildImageGlowFilter(glowColor: string): string {
+  const inner = hexToRgba(glowColor, 0.95);
+  const outer = hexToRgba(glowColor, 0.78);
+  return `drop-shadow(0 0 10px ${inner}) drop-shadow(0 0 22px ${outer})`;
+}
+
 export function addCustomColorToList(
   existing: readonly string[],
   rawColor: string
@@ -225,6 +244,10 @@ export function clampFontSize(size: number): number {
 
 export function clampBoxWidth(widthPercent: number): number {
   return Math.min(95, Math.max(24, Math.round(widthPercent)));
+}
+
+export function clampImageWidthPercent(widthPercent: number): number {
+  return Math.min(92, Math.max(8, Math.round(widthPercent * 10) / 10));
 }
 
 export function clampPositionPercent(val: number): number {
@@ -374,6 +397,41 @@ export function computeExportTextLayout(params: {
   };
 }
 
+export function computeExportImageOverlayRect(params: {
+  xPercent: number;
+  yPercent: number;
+  widthPercent: number;
+  naturalWidth: number;
+  naturalHeight: number;
+  outW: number;
+  outH: number;
+}): { x: number; y: number; width: number; height: number; cx: number; cy: number } {
+  const {
+    xPercent,
+    yPercent,
+    widthPercent,
+    naturalWidth,
+    naturalHeight,
+    outW,
+    outH,
+  } = params;
+
+  const width = Math.max(1, (clampImageWidthPercent(widthPercent) / 100) * outW);
+  const aspect =
+    naturalWidth > 0 && naturalHeight > 0 ? naturalHeight / naturalWidth : 1;
+  const height = Math.max(1, width * aspect);
+  const cx = (xPercent / 100) * outW;
+  const cy = (yPercent / 100) * outH;
+  return {
+    x: cx - width / 2,
+    y: cy - height / 2,
+    width,
+    height,
+    cx,
+    cy,
+  };
+}
+
 export function hasPendingEdits(state: MediaEditState): boolean {
   return (
     state.zoom !== 1 ||
@@ -383,6 +441,7 @@ export function hasPendingEdits(state: MediaEditState): boolean {
     state.brightness !== 100 ||
     state.contrast !== 100 ||
     state.cropAspect !== 'original' ||
-    state.textOverlay.text.trim().length > 0
+    state.textOverlay.text.trim().length > 0 ||
+    Boolean(state.imageOverlay)
   );
 }

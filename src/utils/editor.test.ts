@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   addCustomColorToList,
   buildCssFilterString,
+  buildImageGlowFilter,
   buildTextGlowShadow,
   clampBoxWidth,
   clampFontSize,
+  clampImageWidthPercent,
   clampPositionPercent,
   computeCropRect,
+  computeExportImageOverlayRect,
   computeExportTextLayout,
   containsUrduOrArabic,
   createInitialEditState,
@@ -120,4 +123,42 @@ test('computeExportTextLayout preserves exact 1:1 preview-to-canvas font and box
   assert.equal(layout.scaledFontSize, 82);
   assert.equal(layout.boxW, 816);
   assert.equal(layout.lineHeight, 82 * 1.85);
+});
+
+test('image overlay helpers clamp width, build drop-shadow glow, compute export rect, and flag pending edits', () => {
+  assert.equal(clampImageWidthPercent(2), 8);
+  assert.equal(clampImageWidthPercent(150), 92);
+  assert.equal(clampImageWidthPercent(22.34), 22.3);
+
+  const glowFilter = buildImageGlowFilter('#fde047');
+  assert.ok(glowFilter.includes('drop-shadow('));
+  assert.ok(glowFilter.includes('rgba(253, 224, 71, 0.95)'));
+
+  const rect = computeExportImageOverlayRect({
+    xPercent: 50,
+    yPercent: 50,
+    widthPercent: 25,
+    naturalWidth: 400,
+    naturalHeight: 200,
+    outW: 1000,
+    outH: 800,
+  });
+  assert.equal(rect.width, 250);
+  assert.equal(rect.height, 125);
+  assert.equal(rect.x, 375);
+  assert.equal(rect.y, 337.5);
+
+  const state = createInitialEditState();
+  assert.equal(hasPendingEdits(state), false);
+  state.imageOverlay = {
+    dataUrl: 'data:image/png;base64,abc',
+    xPercent: 50,
+    yPercent: 50,
+    widthPercent: 20,
+    naturalWidth: 200,
+    naturalHeight: 200,
+    hasGlow: false,
+    glowColor: '#ffffff',
+  };
+  assert.equal(hasPendingEdits(state), true);
 });
