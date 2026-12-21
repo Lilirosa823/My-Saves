@@ -6,19 +6,31 @@ import {
   buildImageGlowFilter,
   buildTextGlowShadow,
   clampBoxWidth,
+  clampCropBox,
+  clampFineRotation,
   clampFontSize,
+  clampImageHeightPercent,
+  clampImagePositionPercent,
+  clampImageRotationDeg,
   clampImageWidthPercent,
   clampPositionPercent,
+  computeCropBoxForAspect,
   computeCropRect,
+  computeExportCropRect,
   computeExportImageOverlayRect,
   computeExportTextLayout,
+  computeRotatedBoundingBox,
   containsUrduOrArabic,
   createInitialEditState,
   cycleFont,
+  getTotalRotationDeg,
   hasPendingEdits,
   hexToRgba,
+  isFullCropBox,
   isRtlOverlay,
   normalizeHexColor,
+  resizeCropBox,
+  resizeImageOverlay,
   rotateNext90,
   stepZoom,
   wrapTextLines,
@@ -125,10 +137,16 @@ test('computeExportTextLayout preserves exact 1:1 preview-to-canvas font and box
   assert.equal(layout.lineHeight, 82 * 1.85);
 });
 
-test('image overlay helpers clamp width, build drop-shadow glow, compute export rect, and flag pending edits', () => {
-  assert.equal(clampImageWidthPercent(2), 8);
-  assert.equal(clampImageWidthPercent(150), 92);
+test('image overlay helpers clamp width/height past 100%, build drop-shadow glow, compute export rect, and flag pending edits', () => {
+  assert.equal(clampImageWidthPercent(2), 6);
+  assert.equal(clampImageWidthPercent(150), 150);
+  assert.equal(clampImageWidthPercent(320), 250);
   assert.equal(clampImageWidthPercent(22.34), 22.3);
+  assert.equal(clampImageHeightPercent(180), 180);
+  assert.equal(clampImagePositionPercent(-50), -30);
+  assert.equal(clampImagePositionPercent(180), 130);
+  assert.equal(clampImageRotationDeg(200), -160);
+  assert.equal(clampImageRotationDeg(-190), 170);
 
   const glowFilter = buildImageGlowFilter('#fde047');
   assert.ok(glowFilter.includes('drop-shadow('));
@@ -147,6 +165,73 @@ test('image overlay helpers clamp width, build drop-shadow glow, compute export 
   assert.equal(rect.height, 125);
   assert.equal(rect.x, 375);
   assert.equal(rect.y, 337.5);
+  assert.equal(rect.rotationDeg, 0);
+
+  // Explicit freeform height and rotation
+  const stretched = computeExportImageOverlayRect({
+    xPercent: 50,
+    yPercent: 50,
+    widthPercent: 110,
+    heightPercent: 125,
+    rotationDeg: 15,
+    naturalWidth: 400,
+    naturalHeight: 200,
+    outW: 1000,
+    outH: 800,
+  });
+  assert.equal(stretched.width, 1100);
+  assert.equal(stretched.height, 1000);
+  assert.equal(stretched.rotationDeg, 15);
+
+  // Dragging bottom edge down expands height while pinning top edge
+  const stretchBottom = resizeImageOverlay({
+    origX: 50,
+    origY: 50,
+    origWidthPct: 50,
+    origHeightPct: 40,
+    rotationDeg: 0,
+    handle: 'b',
+    dxPx: 0,
+    dyPx: 100,
+    previewW: 500,
+    previewH: 500,
+  });
+  assert.equal(stretchBottom.widthPercent, 50);
+  assert.equal(stretchBottom.heightPercent, 60);
+  assert.equal(stretchBottom.yPercent, 60);
+
+  // Dragging bottom-right corner past 100% grows both dimensions freely
+  const stretchCorner = resizeImageOverlay({
+    origX: 50,
+    origY: 50,
+    origWidthPct: 90,
+    origHeightPct: 90,
+    rotationDeg: 0,
+    handle: 'br',
+    dxPx: 150,
+    dyPx: 200,
+    previewW: 500,
+    previewH: 500,
+  });
+  assert.equal(stretchCorner.widthPercent, 120);
+  assert.equal(stretchCorner.heightPercent, 130);
+
+  // Dragging a 90-degree rotated right edge downward grows width in local space
+  const rotatedDrag = resizeImageOverlay({
+    origX: 50,
+    origY: 50,
+    origWidthPct: 40,
+    origHeightPct: 40,
+    rotationDeg: 90,
+    handle: 'r',
+    dxPx: 0,
+    dyPx: 50,
+    previewW: 500,
+    previewH: 500,
+  });
+  assert.equal(rotatedDrag.widthPercent, 50);
+  assert.equal(rotatedDrag.heightPercent, 40);
+  assert.equal(rotatedDrag.yPercent, 55);
 
   const state = createInitialEditState();
   assert.equal(hasPendingEdits(state), false);
@@ -160,5 +245,72 @@ test('image overlay helpers clamp width, build drop-shadow glow, compute export 
     hasGlow: false,
     glowColor: '#ffffff',
   };
+  assert.equal(hasPendingEdits(state), true);
+});
+
+test('freeform crop box helpers clamp, resize handles, compute aspect box, and export pixel rect', () => {
+  const start = { x: 20, y: 20, width: 40, height: 40 };
+  assert.equal(isFullCropBox(start), false);
+  assert.equal(isFullCropBox({ x: 0, y: 0, width: 100, height: 100 }), true);
+
+  assert.deepEqual(resizeCropBox(start, 'move', 60, -30), {
+    x: 60,
+    y: 0,
+    width: 40,
+    height: 40,
+  });
+  assert.deepEqual(resizeCropBox(start, 'se', 15, 10), {
+    x: 20,
+    y: 20,
+    width: 55,
+    height: 50,
+  });
+  assert.deepEqual(resizeCropBox(start, 'nw', -10, -5), {
+    x: 10,
+    y: 15,
+    width: 50,
+    height: 45,
+  });
+
+  // Enforces minimum size
+  const tiny = resizeCropBox(start, 'e', -90, 0, 10);
+  assert.equal(tiny.width, 10);
+
+  assert.deepEqual(clampCropBox({ x: -10, y: 95, width: 40, height: 40 }), {
+    x: 0,
+    y: 60,
+    width: 40,
+    height: 40,
+  });
+
+  assert.deepEqual(computeCropBoxForAspect(1600, 800, '1:1'), {
+    x: 25,
+    y: 0,
+    width: 50,
+    height: 100,
+  });
+
+  assert.deepEqual(computeExportCropRect(1000, 500, { x: 25, y: 10, width: 50, height: 80 }), {
+    sx: 250,
+    sy: 50,
+    sw: 500,
+    sh: 400,
+  });
+});
+
+test('fine rotation helpers clamp to [-180, 180], sum with 90-degree turns, and compute bounding box', () => {
+  assert.equal(clampFineRotation(250), 180);
+  assert.equal(clampFineRotation(-250), -180);
+  assert.equal(clampFineRotation(14.4), 14);
+  assert.equal(getTotalRotationDeg({ rotationDeg: 90, fineRotationDeg: -15 }), 75);
+
+  assert.deepEqual(computeRotatedBoundingBox(1000, 600, 0), { width: 1000, height: 600 });
+  assert.deepEqual(computeRotatedBoundingBox(1000, 600, 90), { width: 600, height: 1000 });
+  const diag = computeRotatedBoundingBox(1000, 1000, 45);
+  assert.ok(diag.width > 1400 && diag.width < 1420);
+
+  const state = createInitialEditState();
+  assert.equal(hasPendingEdits(state), false);
+  state.fineRotationDeg = 7;
   assert.equal(hasPendingEdits(state), true);
 });

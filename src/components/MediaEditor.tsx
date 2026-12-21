@@ -30,29 +30,44 @@ import {
   buildImageGlowFilter,
   buildTextGlowShadow,
   clampBoxWidth,
+  clampCropBox,
+  clampFineRotation,
   clampFontSize,
+  clampImageHeightPercent,
+  clampImagePositionPercent,
+  clampImageRotationDeg,
   clampImageWidthPercent,
   clampPositionPercent,
-  computeCropRect,
+  computeCropBoxForAspect,
+  computeExportCropRect,
   computeExportImageOverlayRect,
   computeExportTextLayout,
+  computeRotatedBoundingBox,
   createInitialEditState,
   CROP_ASPECTS,
   cycleFont,
   EDITOR_FONTS,
   EXTRA_COLOR_SUGGESTIONS,
   FILTER_PRESETS,
+  FULL_CROP_BOX,
   getFontMeta,
+  getTotalRotationDeg,
   GLOW_COLORS,
   hexToRgba,
+  isFullCropBox,
   isRtlOverlay,
   normalizeHexColor,
+  resizeCropBox,
+  resizeImageOverlay,
   rotateNext90,
   stepZoom,
   TEXT_COLORS,
   wrapTextLines,
+  type CropBoxPercent,
+  type CropHandle,
   type EditorFontId,
   type EditorTab,
+  type ImageResizeHandle,
   type MediaEditState,
 } from '../utils/editor';
 import { fileToDataUrl } from '../utils/localMediaStore';
@@ -86,41 +101,122 @@ async function renderEditedImageToBlob(
     el.src = imageUrl;
   });
 
-  const { sx, sy, sw, sh } = computeCropRect(
-    img.naturalWidth,
-    img.naturalHeight,
-    edit.cropAspect
-  );
-
-  const isQuarterTurn = edit.rotationDeg === 90 || edit.rotationDeg === 270;
-  const targetW = isQuarterTurn ? sh : sw;
-  const targetH = isQuarterTurn ? sw : sh;
-
-  // Cap max output dimension at 2400px to keep file size reasonable
+  const natW = img.naturalWidth || 1;
+  const natH = img.naturalHeight || 1;
+  const totalRotationDeg = getTotalRotationDeg(edit);
+  const fullCrop = isFullCropBox(edit.cropBox);
+  const filterStr = buildCssFilterString(edit);
   const maxDim = 2400;
-  const scale = Math.min(1, maxDim / Math.max(targetW, targetH));
-  const outW = Math.max(1, Math.round(targetW * scale));
-  const outH = Math.max(1, Math.round(targetH * scale));
 
-  const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Canvas rendering context unavailable.');
-  }
+  let canvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D;
+  let outW: number;
+  let outH: number;
+  let overlayRefW = previewSize?.width && previewSize.width > 0 ? previewSize.width : natW;
+  let overlayRefH = previewSize?.height && previewSize.height > 0 ? previewSize.height : natH;
+  let overlayOffsetX = 0;
+  let overlayOffsetY = 0;
+  let overlayStageScaleX = 1;
+  let overlayStageScaleY = 1;
 
-  ctx.save();
-  ctx.filter = buildCssFilterString(edit);
-  ctx.translate(outW / 2, outH / 2);
-  ctx.rotate((edit.rotationDeg * Math.PI) / 180);
-  if (edit.flipX) {
-    ctx.scale(-1, 1);
+  if (fullCrop) {
+    // Preserve every corner when rotating without a custom crop box
+    const bbox = computeRotatedBoundingBox(natW, natH, totalRotationDeg);
+    const scale = Math.min(1, maxDim / Math.max(bbox.width, bbox.height));
+    outW = Math.max(1, Math.round(bbox.width * scale));
+    outH = Math.max(1, Math.round(bbox.height * scale));
+
+    canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const context = canvas.getContext('2d');
+    if (!context) {
+      throw new Error('Canvas rendering context unavailable.');
+    }
+    ctx = context;
+
+    ctx.save();
+    if (totalRotationDeg % 90 !== 0) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, outW, outH);
+    }
+    ctx.filter = filterStr;
+    ctx.translate(outW / 2, outH / 2);
+    ctx.rotate((totalRotationDeg * Math.PI) / 180);
+    if (edit.flipX) {
+      ctx.scale(-1, 1);
+    }
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    ctx.restore();
+  } else {
+    // WYSIWYG stage matching previewRef aspect, then slice exact cropBox
+    const refW = previewSize?.width && previewSize.width > 0 ? previewSize.width : natW;
+    const refH = previewSize?.height && previewSize.height > 0 ? previewSize.height : natH;
+    const stageBaseW = natW;
+    const stageBaseH = Math.max(1, Math.round(natW * (refH / refW)));
+    const cropRect = computeExportCropRect(stageBaseW, stageBaseH, edit.cropBox);
+    const cropScale = Math.min(1, maxDim / Math.max(cropRect.sw, cropRect.sh));
+
+    const stageW = Math.max(1, Math.round(stageBaseW * cropScale));
+    const stageH = Math.max(1, Math.round(stageBaseH * cropScale));
+    const stageCanvas = document.createElement('canvas');
+    stageCanvas.width = stageW;
+    stageCanvas.height = stageH;
+    const stageCtx = stageCanvas.getContext('2d');
+    if (!stageCtx) {
+      throw new Error('Canvas rendering context unavailable.');
+    }
+
+    // Fit natural photo inside stageCanvas just like object-contain in previewRef
+    const fitScale = Math.min(stageW / natW, stageH / natH);
+    const drawW = natW * fitScale * edit.zoom;
+    const drawH = natH * fitScale * edit.zoom;
+
+    stageCtx.save();
+    stageCtx.fillStyle = '#000000';
+    stageCtx.fillRect(0, 0, stageW, stageH);
+    stageCtx.filter = filterStr;
+    stageCtx.translate(stageW / 2, stageH / 2);
+    stageCtx.rotate((totalRotationDeg * Math.PI) / 180);
+    if (edit.flipX) {
+      stageCtx.scale(-1, 1);
+    }
+    stageCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    stageCtx.restore();
+
+    const scaledCrop = computeExportCropRect(stageW, stageH, edit.cropBox);
+    outW = scaledCrop.sw;
+    outH = scaledCrop.sh;
+
+    canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const context = canvas.getContext('2d');
+    if (!context) {
+      throw new Error('Canvas rendering context unavailable.');
+    }
+    ctx = context;
+    ctx.drawImage(
+      stageCanvas,
+      scaledCrop.sx,
+      scaledCrop.sy,
+      scaledCrop.sw,
+      scaledCrop.sh,
+      0,
+      0,
+      outW,
+      outH
+    );
+
+    overlayRefW = refW;
+    overlayRefH = refH;
+    overlayOffsetX = scaledCrop.sx;
+    overlayOffsetY = scaledCrop.sy;
+    overlayStageScaleX = stageW;
+    overlayStageScaleY = stageH;
   }
-  const drawW = sw * scale;
-  const drawH = sh * scale;
-  ctx.drawImage(img, sx, sy, sw, sh, -drawW / 2, -drawH / 2, drawW, drawH);
-  ctx.restore();
 
   // Render pasted transparent image overlay 1:1 with preview
   if (edit.imageOverlay?.dataUrl) {
@@ -131,34 +227,44 @@ async function renderEditedImageToBlob(
       el.src = edit.imageOverlay!.dataUrl;
     });
 
+    const stageOutW = fullCrop ? outW : overlayStageScaleX;
+    const stageOutH = fullCrop ? outH : overlayStageScaleY;
     const rect = computeExportImageOverlayRect({
       xPercent: edit.imageOverlay.xPercent,
       yPercent: edit.imageOverlay.yPercent,
       widthPercent: edit.imageOverlay.widthPercent,
+      heightPercent: edit.imageOverlay.heightPercent,
+      rotationDeg: edit.imageOverlay.rotationDeg ?? 0,
       naturalWidth: overlayImg.naturalWidth || edit.imageOverlay.naturalWidth,
       naturalHeight: overlayImg.naturalHeight || edit.imageOverlay.naturalHeight,
-      outW,
-      outH,
+      outW: stageOutW,
+      outH: stageOutH,
     });
+    const centerDrawX = rect.cx - overlayOffsetX;
+    const centerDrawY = rect.cy - overlayOffsetY;
+    const halfW = rect.width / 2;
+    const halfH = rect.height / 2;
 
     ctx.save();
+    ctx.translate(centerDrawX, centerDrawY);
+    if (rect.rotationDeg !== 0) {
+      ctx.rotate((rect.rotationDeg * Math.PI) / 180);
+    }
     if (edit.imageOverlay.hasGlow) {
       const glowHex = edit.imageOverlay.glowColor || '#22d3ee';
-      const refW = previewSize?.width && previewSize.width > 0 ? previewSize.width : 560;
-      const refH = previewSize?.height && previewSize.height > 0 ? previewSize.height : 560;
-      const displayScale = Math.min(outW / refW, outH / refH);
+      const displayScale = Math.min(stageOutW / overlayRefW, stageOutH / overlayRefH);
       // Two soft shadow passes match CSS drop-shadow silhouette glow cleanly
       ctx.shadowColor = hexToRgba(glowHex, 0.78);
       ctx.shadowBlur = Math.max(8, Math.round(22 * displayScale));
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 0;
-      ctx.drawImage(overlayImg, rect.x, rect.y, rect.width, rect.height);
+      ctx.drawImage(overlayImg, -halfW, -halfH, rect.width, rect.height);
 
       ctx.shadowColor = hexToRgba(glowHex, 0.95);
       ctx.shadowBlur = Math.max(4, Math.round(10 * displayScale));
-      ctx.drawImage(overlayImg, rect.x, rect.y, rect.width, rect.height);
+      ctx.drawImage(overlayImg, -halfW, -halfH, rect.width, rect.height);
     } else {
-      ctx.drawImage(overlayImg, rect.x, rect.y, rect.width, rect.height);
+      ctx.drawImage(overlayImg, -halfW, -halfH, rect.width, rect.height);
     }
     ctx.restore();
   }
@@ -168,6 +274,8 @@ async function renderEditedImageToBlob(
   if (overlayText) {
     const fontMeta = getFontMeta(edit.textOverlay.fontId);
     const rtl = isRtlOverlay(edit.textOverlay.fontId, overlayText);
+    const stageOutW = fullCrop ? outW : overlayStageScaleX;
+    const stageOutH = fullCrop ? outH : overlayStageScaleY;
     const {
       displayScale,
       scaledFontSize,
@@ -184,10 +292,10 @@ async function renderEditedImageToBlob(
       xPercent: edit.textOverlay.xPercent,
       yPercent: edit.textOverlay.yPercent,
       rtl,
-      outW,
-      outH,
-      previewWidth: previewSize?.width,
-      previewHeight: previewSize?.height,
+      outW: stageOutW,
+      outH: stageOutH,
+      previewWidth: overlayRefW,
+      previewHeight: overlayRefH,
     });
 
     const weight = edit.textOverlay.isBold ? '700' : '500';
@@ -225,12 +333,15 @@ async function renderEditedImageToBlob(
 
     const boxH = lines.length * lineHeight + padY * 2;
     const minCx = boxW / 2 + 2 * displayScale;
-    const maxCx = Math.max(minCx, outW - boxW / 2 - 2 * displayScale);
-    const cx = Math.min(maxCx, Math.max(minCx, rawCx));
+    const maxCx = Math.max(minCx, stageOutW - boxW / 2 - 2 * displayScale);
+    const stageCx = Math.min(maxCx, Math.max(minCx, rawCx));
 
     const minCy = boxH / 2 + 2 * displayScale;
-    const maxCy = Math.max(minCy, outH - boxH / 2 - 2 * displayScale);
-    const cy = Math.min(maxCy, Math.max(minCy, rawCy));
+    const maxCy = Math.max(minCy, stageOutH - boxH / 2 - 2 * displayScale);
+    const stageCy = Math.min(maxCy, Math.max(minCy, rawCy));
+
+    const cx = stageCx - overlayOffsetX;
+    const cy = stageCy - overlayOffsetY;
 
     if (edit.textOverlay.hasBackground) {
       ctx.fillStyle = 'rgba(15, 10, 26, 0.75)';
@@ -285,11 +396,20 @@ export function MediaEditor({
 }: MediaEditorProps) {
   const [activeTab, setActiveTab] = useState<EditorTab>('text');
   const resolvedMediaUrl = useResolvedMediaUrl(entry.mediaUrl);
-  const [editState, setEditState] = useState<MediaEditState>(() =>
-    entry.mediaType === 'video' && initialVideoEdit
-      ? initialVideoEdit
-      : createInitialEditState()
-  );
+  const [editState, setEditState] = useState<MediaEditState>(() => {
+    const defaults = createInitialEditState();
+    if (entry.mediaType === 'video' && initialVideoEdit) {
+      return {
+        ...defaults,
+        ...initialVideoEdit,
+        fineRotationDeg: clampFineRotation(initialVideoEdit.fineRotationDeg ?? 0),
+        cropBox: initialVideoEdit.cropBox
+          ? clampCropBox(initialVideoEdit.cropBox)
+          : { ...FULL_CROP_BOX },
+      };
+    }
+    return defaults;
+  });
   type DragSession =
     | {
         kind: 'move';
@@ -319,17 +439,29 @@ export function MediaEditor({
         origY: number;
       }
     | {
-        kind: 'corner-image';
-        corner: 'tl' | 'tr' | 'bl' | 'br';
+        kind: 'resize-image';
+        handle: ImageResizeHandle;
         startX: number;
         startY: number;
+        origX: number;
+        origY: number;
         origWidthPercent: number;
+        origHeightPercent: number;
+        origRotationDeg: number;
       }
     | {
-        kind: 'side-image';
-        side: 'left' | 'right';
+        kind: 'rotate-image';
+        centerX: number;
+        centerY: number;
+        startAngleDeg: number;
+        origRotationDeg: number;
+      }
+    | {
+        kind: 'crop';
+        handle: CropHandle;
         startX: number;
-        origWidthPercent: number;
+        startY: number;
+        origCropBox: CropBoxPercent;
       };
 
   const [isMoreOpen, setIsMoreOpen] = useState(false);
@@ -343,6 +475,10 @@ export function MediaEditor({
     'glow' | 'image-glow' | 'text' | null
   >(null);
   const [pickerHex, setPickerHex] = useState('#22c55e');
+  const [naturalMediaSize, setNaturalMediaSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
@@ -367,8 +503,8 @@ export function MediaEditor({
   );
   const cssFilter = buildCssFilterString(editState);
 
-  const activeCropRatio =
-    CROP_ASPECTS.find((a) => a.id === editState.cropAspect)?.ratio ?? null;
+  const totalRotationDeg = getTotalRotationDeg(editState);
+  const hasCustomCrop = !isFullCropBox(editState.cropBox);
 
   const updateTextOverlay = (
     patch: Partial<MediaEditState['textOverlay']>
@@ -410,13 +546,25 @@ export function MediaEditor({
         }
       );
 
+      const rect = previewRef.current?.getBoundingClientRect();
+      const previewAspect =
+        rect && rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 1;
+      const initialWidthPct = clampImageWidthPercent(28);
+      const naturalAspect =
+        dims.width > 0 && dims.height > 0 ? dims.height / dims.width : 1;
+      const initialHeightPct = clampImageHeightPercent(
+        initialWidthPct * naturalAspect * previewAspect
+      );
+
       setEditState((prev) => ({
         ...prev,
         imageOverlay: {
           dataUrl,
           xPercent: 50,
           yPercent: 50,
-          widthPercent: clampImageWidthPercent(20),
+          widthPercent: initialWidthPct,
+          heightPercent: initialHeightPct,
+          rotationDeg: 0,
           naturalWidth: dims.width,
           naturalHeight: dims.height,
           hasGlow: false,
@@ -618,30 +766,51 @@ export function MediaEditor({
         const dxPct = ((e.clientX - dragSession.startX) / previewW) * 100;
         const dyPct = ((e.clientY - dragSession.startY) / previewH) * 100;
         updateImageOverlay({
-          xPercent: clampPositionPercent(dragSession.origX + dxPct),
-          yPercent: clampPositionPercent(dragSession.origY + dyPct),
+          xPercent: clampImagePositionPercent(dragSession.origX + dxPct),
+          yPercent: clampImagePositionPercent(dragSession.origY + dyPct),
         });
-      } else if (dragSession.kind === 'corner-image') {
+      } else if (dragSession.kind === 'resize-image') {
+        const next = resizeImageOverlay({
+          origX: dragSession.origX,
+          origY: dragSession.origY,
+          origWidthPct: dragSession.origWidthPercent,
+          origHeightPct: dragSession.origHeightPercent,
+          rotationDeg: dragSession.origRotationDeg,
+          handle: dragSession.handle,
+          dxPx: e.clientX - dragSession.startX,
+          dyPx: e.clientY - dragSession.startY,
+          previewW,
+          previewH,
+        });
+        updateImageOverlay(next);
+      } else if (dragSession.kind === 'rotate-image') {
+        const currentAngleDeg =
+          (Math.atan2(
+            e.clientY - dragSession.centerY,
+            e.clientX - dragSession.centerX
+          ) *
+            180) /
+          Math.PI;
+        updateImageOverlay({
+          rotationDeg: clampImageRotationDeg(
+            dragSession.origRotationDeg +
+              (currentAngleDeg - dragSession.startAngleDeg)
+          ),
+        });
+      } else if (dragSession.kind === 'crop') {
         const dxPct = ((e.clientX - dragSession.startX) / previewW) * 100;
         const dyPct = ((e.clientY - dragSession.startY) / previewH) * 100;
-        const sx =
-          dragSession.corner === 'tr' || dragSession.corner === 'br' ? 1 : -1;
-        const sy =
-          dragSession.corner === 'bl' || dragSession.corner === 'br' ? 1 : -1;
-        const deltaPct = (dxPct * sx + dyPct * sy) * 0.9;
-        updateImageOverlay({
-          widthPercent: clampImageWidthPercent(
-            dragSession.origWidthPercent + deltaPct
-          ),
-        });
-      } else if (dragSession.kind === 'side-image') {
-        const dxPct = ((e.clientX - dragSession.startX) / previewW) * 100;
-        const deltaW = (dragSession.side === 'right' ? 1 : -1) * dxPct * 2;
-        updateImageOverlay({
-          widthPercent: clampImageWidthPercent(
-            dragSession.origWidthPercent + deltaW
-          ),
-        });
+        const nextBox = resizeCropBox(
+          dragSession.origCropBox,
+          dragSession.handle,
+          dxPct,
+          dyPct
+        );
+        setEditState((prev) => ({
+          ...prev,
+          cropBox: nextBox,
+          cropAspect: isFullCropBox(nextBox) ? 'original' : prev.cropAspect,
+        }));
       }
     };
 
@@ -886,46 +1055,247 @@ export function MediaEditor({
       >
         <div
           ref={previewRef}
-          style={
-            activeCropRatio
-              ? { aspectRatio: String(activeCropRatio) }
-              : undefined
-          }
-          className={`relative flex items-center justify-center overflow-hidden ${
-            activeCropRatio
-              ? 'max-w-full max-h-[54vh] lg:max-h-[82vh] w-auto h-full border border-white/20 rounded-lg'
-              : 'max-w-full max-h-[54vh] lg:max-h-[84vh]'
-          }`}
+          className="relative flex items-center justify-center max-w-full max-h-[54vh] lg:max-h-[84vh]"
         >
-          <div
-            style={{
-              transform: `scale(${editState.zoom}) rotate(${editState.rotationDeg}deg) scaleX(${
-                editState.flipX ? -1 : 1
-              })`,
-              filter: cssFilter,
-            }}
-            className="transition-transform duration-150 flex items-center justify-center w-full h-full"
-          >
-            {entry.mediaType === 'video' ? (
-              <video
-                src={resolvedMediaUrl || undefined}
-                controls
-                playsInline
-                className={`max-h-[54vh] lg:max-h-[82vh] max-w-full ${
-                  activeCropRatio ? 'w-full h-full object-cover' : 'object-contain'
-                }`}
-              />
-            ) : (
-              <img
-                src={resolvedMediaUrl || undefined}
-                alt={entry.title}
-                referrerPolicy="no-referrer"
-                className={`max-h-[54vh] lg:max-h-[82vh] max-w-full ${
-                  activeCropRatio ? 'w-full h-full object-cover' : 'object-contain'
-                }`}
-              />
-            )}
+          <div className="overflow-hidden flex items-center justify-center w-full h-full">
+            <div
+              style={{
+                transform: `scale(${editState.zoom}) rotate(${totalRotationDeg}deg) scaleX(${
+                  editState.flipX ? -1 : 1
+                })`,
+                filter: cssFilter,
+              }}
+              className={`${
+                activeTab === 'crop' || dragSession?.kind === 'crop'
+                  ? 'transition-none'
+                  : 'transition-transform duration-150'
+              } flex items-center justify-center w-full h-full`}
+            >
+              {entry.mediaType === 'video' ? (
+                <video
+                  src={resolvedMediaUrl || undefined}
+                  controls={activeTab !== 'crop'}
+                  playsInline
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setNaturalMediaSize({
+                        width: v.videoWidth,
+                        height: v.videoHeight,
+                      });
+                    }
+                  }}
+                  className="max-h-[54vh] lg:max-h-[82vh] max-w-full object-contain"
+                />
+              ) : (
+                <img
+                  src={resolvedMediaUrl || undefined}
+                  alt={entry.title}
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  onLoad={(e) => {
+                    const el = e.currentTarget;
+                    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                      setNaturalMediaSize({
+                        width: el.naturalWidth,
+                        height: el.naturalHeight,
+                      });
+                    }
+                  }}
+                  className="max-h-[54vh] lg:max-h-[82vh] max-w-full object-contain select-none"
+                />
+              )}
+            </div>
           </div>
+
+          {/* Crop dimmed outer mask (visible on crop tab always, or on other tabs when a custom crop is set) */}
+          {(activeTab === 'crop' || hasCustomCrop) && (
+            <>
+              <div
+                aria-hidden="true"
+                style={{
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: `${editState.cropBox.y}%`,
+                }}
+                className="pointer-events-none absolute bg-black/60 z-[25]"
+              />
+              <div
+                aria-hidden="true"
+                style={{
+                  left: 0,
+                  right: 0,
+                  top: `${editState.cropBox.y + editState.cropBox.height}%`,
+                  bottom: 0,
+                }}
+                className="pointer-events-none absolute bg-black/60 z-[25]"
+              />
+              <div
+                aria-hidden="true"
+                style={{
+                  left: 0,
+                  width: `${editState.cropBox.x}%`,
+                  top: `${editState.cropBox.y}%`,
+                  height: `${editState.cropBox.height}%`,
+                }}
+                className="pointer-events-none absolute bg-black/60 z-[25]"
+              />
+              <div
+                aria-hidden="true"
+                style={{
+                  left: `${editState.cropBox.x + editState.cropBox.width}%`,
+                  right: 0,
+                  top: `${editState.cropBox.y}%`,
+                  height: `${editState.cropBox.height}%`,
+                }}
+                className="pointer-events-none absolute bg-black/60 z-[25]"
+              />
+            </>
+          )}
+
+          {/* Subtle active crop border when outside the Crop tab */}
+          {activeTab !== 'crop' && hasCustomCrop && (
+            <div
+              aria-hidden="true"
+              style={{
+                left: `${editState.cropBox.x}%`,
+                top: `${editState.cropBox.y}%`,
+                width: `${editState.cropBox.width}%`,
+                height: `${editState.cropBox.height}%`,
+              }}
+              className="pointer-events-none absolute z-[26] border border-purple-300/70"
+            />
+          )}
+
+          {/* Interactive Freeform Crop Boundary with 4 Corners + 4 Edges */}
+          {activeTab === 'crop' && (
+            <div
+              data-testid="crop-guide-box"
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDragSession({
+                  kind: 'crop',
+                  handle: 'move',
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origCropBox: editState.cropBox,
+                });
+              }}
+              style={{
+                left: `${editState.cropBox.x}%`,
+                top: `${editState.cropBox.y}%`,
+                width: `${editState.cropBox.width}%`,
+                height: `${editState.cropBox.height}%`,
+              }}
+              className="absolute z-[30] cursor-move touch-none border-2 border-white shadow-[0_0_0_1px_rgba(168,85,247,0.95)]"
+            >
+              {/* Rule-of-thirds grid */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 left-1/3 w-px bg-white/30"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 left-2/3 w-px bg-white/30"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-1/3 h-px bg-white/30"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-2/3 h-px bg-white/30"
+              />
+
+              {/* 4 Corner Handles */}
+              {(
+                [
+                  {
+                    handle: 'nw' as CropHandle,
+                    label: 'Crop corner top left',
+                    cls: '-top-2 -left-2 cursor-nwse-resize',
+                  },
+                  {
+                    handle: 'ne' as CropHandle,
+                    label: 'Crop corner top right',
+                    cls: '-top-2 -right-2 cursor-nesw-resize',
+                  },
+                  {
+                    handle: 'sw' as CropHandle,
+                    label: 'Crop corner bottom left',
+                    cls: '-bottom-2 -left-2 cursor-nesw-resize',
+                  },
+                  {
+                    handle: 'se' as CropHandle,
+                    label: 'Crop corner bottom right',
+                    cls: '-bottom-2 -right-2 cursor-nwse-resize',
+                  },
+                ] as const
+              ).map(({ handle, label, cls }) => (
+                <button
+                  key={handle}
+                  type="button"
+                  aria-label={label}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setDragSession({
+                      kind: 'crop',
+                      handle,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      origCropBox: editState.cropBox,
+                    });
+                  }}
+                  className={`absolute ${cls} w-4 h-4 rounded-full bg-white border-2 border-purple-600 shadow-md hover:scale-110 transition-transform touch-none`}
+                />
+              ))}
+
+              {/* 4 Edge Handles */}
+              {(
+                [
+                  {
+                    handle: 'n' as CropHandle,
+                    label: 'Crop edge top',
+                    cls: '-top-1.5 left-1/2 -translate-x-1/2 w-8 h-2.5 cursor-ns-resize',
+                  },
+                  {
+                    handle: 's' as CropHandle,
+                    label: 'Crop edge bottom',
+                    cls: '-bottom-1.5 left-1/2 -translate-x-1/2 w-8 h-2.5 cursor-ns-resize',
+                  },
+                  {
+                    handle: 'w' as CropHandle,
+                    label: 'Crop edge left',
+                    cls: '-left-1.5 top-1/2 -translate-y-1/2 w-2.5 h-8 cursor-ew-resize',
+                  },
+                  {
+                    handle: 'e' as CropHandle,
+                    label: 'Crop edge right',
+                    cls: '-right-1.5 top-1/2 -translate-y-1/2 w-2.5 h-8 cursor-ew-resize',
+                  },
+                ] as const
+              ).map(({ handle, label, cls }) => (
+                <button
+                  key={handle}
+                  type="button"
+                  aria-label={label}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setDragSession({
+                      kind: 'crop',
+                      handle,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      origCropBox: editState.cropBox,
+                    });
+                  }}
+                  className={`absolute ${cls} rounded-full bg-white border-[1.5px] border-purple-600 shadow-md hover:scale-110 transition-transform touch-none`}
+                />
+              ))}
+            </div>
+          )}
 
           {/* Center alignment hairlines while moving text or image overlay */}
           {((dragSession?.kind === 'move' &&
@@ -949,146 +1319,186 @@ export function MediaEditor({
             />
           )}
 
-          {/* Draggable & Resizable Transparent Pasted Image Overlay */}
-          {editState.imageOverlay && (
-            <div
-              data-testid="image-guide-box"
-              onClick={(e) => {
-                e.stopPropagation();
-                setActiveOverlay('image');
-              }}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                setActiveOverlay('image');
-                setDragSession({
-                  kind: 'move-image',
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  origX: editState.imageOverlay!.xPercent,
-                  origY: editState.imageOverlay!.yPercent,
-                });
-              }}
-              style={{
-                left: `${editState.imageOverlay.xPercent}%`,
-                top: `${editState.imageOverlay.yPercent}%`,
-                width: `${editState.imageOverlay.widthPercent}%`,
-                transform: 'translate(-50%, -50%)',
-              }}
-              className={`absolute cursor-move touch-none ${
-                isImageSelected
-                  ? 'z-[21] border-[1.5px] border-purple-500'
-                  : 'z-20 border border-transparent hover:border-purple-400/50'
-              }`}
-            >
-              <img
-                src={editState.imageOverlay.dataUrl}
-                alt="Pasted overlay image"
-                draggable={false}
-                style={{
-                  filter: editState.imageOverlay.hasGlow
-                    ? buildImageGlowFilter(
-                        editState.imageOverlay.glowColor || '#22d3ee'
-                      )
-                    : 'none',
+          {/* Draggable, Free-Resizable & Rotatable Transparent Pasted Image Overlay */}
+          {editState.imageOverlay && (() => {
+            const ov = editState.imageOverlay;
+            const ovRotation = ov.rotationDeg ?? 0;
+            const getRenderedHeightPct = () => {
+              if (typeof ov.heightPercent === 'number' && Number.isFinite(ov.heightPercent)) {
+                return ov.heightPercent;
+              }
+              const rect = previewRef.current?.getBoundingClientRect();
+              const previewAspect =
+                rect && rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 1;
+              const natAspect =
+                ov.naturalWidth > 0 && ov.naturalHeight > 0
+                  ? ov.naturalHeight / ov.naturalWidth
+                  : 1;
+              return clampImageHeightPercent(ov.widthPercent * natAspect * previewAspect);
+            };
+
+            const startImageResize = (
+              e: React.PointerEvent,
+              handle: ImageResizeHandle
+            ) => {
+              e.stopPropagation();
+              setActiveOverlay('image');
+              setDragSession({
+                kind: 'resize-image',
+                handle,
+                startX: e.clientX,
+                startY: e.clientY,
+                origX: ov.xPercent,
+                origY: ov.yPercent,
+                origWidthPercent: ov.widthPercent,
+                origHeightPercent: getRenderedHeightPct(),
+                origRotationDeg: ovRotation,
+              });
+            };
+
+            const startImageRotate = (e: React.PointerEvent) => {
+              e.stopPropagation();
+              setActiveOverlay('image');
+              const rect = previewRef.current?.getBoundingClientRect();
+              if (!rect) return;
+              const centerX = rect.left + (ov.xPercent / 100) * rect.width;
+              const centerY = rect.top + (ov.yPercent / 100) * rect.height;
+              const startAngleDeg =
+                (Math.atan2(e.clientY - centerY, e.clientX - centerX) * 180) /
+                Math.PI;
+              setDragSession({
+                kind: 'rotate-image',
+                centerX,
+                centerY,
+                startAngleDeg,
+                origRotationDeg: ovRotation,
+              });
+            };
+
+            return (
+              <div
+                data-testid="image-guide-box"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActiveOverlay('image');
                 }}
-                className="w-full h-auto block pointer-events-none select-none"
-              />
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setActiveOverlay('image');
+                  setDragSession({
+                    kind: 'move-image',
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    origX: ov.xPercent,
+                    origY: ov.yPercent,
+                  });
+                }}
+                style={{
+                  left: `${ov.xPercent}%`,
+                  top: `${ov.yPercent}%`,
+                  width: `${ov.widthPercent}%`,
+                  height:
+                    typeof ov.heightPercent === 'number' && Number.isFinite(ov.heightPercent)
+                      ? `${ov.heightPercent}%`
+                      : undefined,
+                  transform: `translate(-50%, -50%) rotate(${ovRotation}deg)`,
+                }}
+                className={`absolute touch-none ${
+                  activeTab === 'crop'
+                    ? 'pointer-events-none z-[15] border border-transparent'
+                    : isImageSelected
+                      ? 'cursor-move z-[21] border-[1.5px] border-purple-500'
+                      : 'cursor-move z-20 border border-transparent hover:border-purple-400/50'
+                }`}
+              >
+                <img
+                  src={ov.dataUrl}
+                  alt="Pasted overlay image"
+                  draggable={false}
+                  style={{
+                    filter: ov.hasGlow
+                      ? buildImageGlowFilter(ov.glowColor || '#22d3ee')
+                      : 'none',
+                  }}
+                  className={`w-full block pointer-events-none select-none ${
+                    typeof ov.heightPercent === 'number' && Number.isFinite(ov.heightPercent)
+                      ? 'h-full object-fill'
+                      : 'h-auto'
+                  }`}
+                />
 
-              {isImageSelected && (
-                <>
-                  <button
-                    type="button"
-                    aria-label="Resize image top left"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragSession({
-                        kind: 'corner-image',
-                        corner: 'tl',
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origWidthPercent: editState.imageOverlay!.widthPercent,
-                      });
-                    }}
-                    className="absolute -top-2 -left-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nwse-resize hover:scale-110 transition-transform"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Resize image top right"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragSession({
-                        kind: 'corner-image',
-                        corner: 'tr',
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origWidthPercent: editState.imageOverlay!.widthPercent,
-                      });
-                    }}
-                    className="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nesw-resize hover:scale-110 transition-transform"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Resize image bottom left"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragSession({
-                        kind: 'corner-image',
-                        corner: 'bl',
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origWidthPercent: editState.imageOverlay!.widthPercent,
-                      });
-                    }}
-                    className="absolute -bottom-2 -left-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nesw-resize hover:scale-110 transition-transform"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Resize image bottom right"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragSession({
-                        kind: 'corner-image',
-                        corner: 'br',
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origWidthPercent: editState.imageOverlay!.widthPercent,
-                      });
-                    }}
-                    className="absolute -bottom-2 -right-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nwse-resize hover:scale-110 transition-transform"
-                  />
+                {isImageSelected && activeTab !== 'crop' && (
+                  <>
+                    {/* Top rotation stem + circular rotate handle */}
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 w-[1.5px] h-6 bg-purple-500/90"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Rotate overlay image"
+                      onPointerDown={startImageRotate}
+                      className="absolute -top-11 left-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-white border-[1.5px] border-purple-500 shadow-md flex items-center justify-center text-purple-700 cursor-grab active:cursor-grabbing hover:scale-110 transition-transform"
+                    >
+                      <RotateCw className="w-3.5 h-3.5 stroke-[2.5]" aria-hidden="true" />
+                    </button>
 
-                  <button
-                    type="button"
-                    aria-label="Adjust image width left"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragSession({
-                        kind: 'side-image',
-                        side: 'left',
-                        startX: e.clientX,
-                        origWidthPercent: editState.imageOverlay!.widthPercent,
-                      });
-                    }}
-                    className="absolute -left-1.5 top-1/2 -translate-y-1/2 w-2.5 h-6 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ew-resize hover:scale-110 transition-transform"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Adjust image width right"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragSession({
-                        kind: 'side-image',
-                        side: 'right',
-                        startX: e.clientX,
-                        origWidthPercent: editState.imageOverlay!.widthPercent,
-                      });
-                    }}
-                    className="absolute -right-1.5 top-1/2 -translate-y-1/2 w-2.5 h-6 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ew-resize hover:scale-110 transition-transform"
-                  />
-                </>
-              )}
-            </div>
-          )}
+                    {/* 4 Corner Handles (free width + height from every corner) */}
+                    <button
+                      type="button"
+                      aria-label="Resize image top left"
+                      onPointerDown={(e) => startImageResize(e, 'tl')}
+                      className="absolute -top-2 -left-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nwse-resize hover:scale-110 transition-transform"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Resize image top right"
+                      onPointerDown={(e) => startImageResize(e, 'tr')}
+                      className="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nesw-resize hover:scale-110 transition-transform"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Resize image bottom left"
+                      onPointerDown={(e) => startImageResize(e, 'bl')}
+                      className="absolute -bottom-2 -left-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nesw-resize hover:scale-110 transition-transform"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Resize image bottom right"
+                      onPointerDown={(e) => startImageResize(e, 'br')}
+                      className="absolute -bottom-2 -right-2 w-4 h-4 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-nwse-resize hover:scale-110 transition-transform"
+                    />
+
+                    {/* 4 Edge Handles (Top / Bottom / Left / Right independent stretching) */}
+                    <button
+                      type="button"
+                      aria-label="Adjust image height top"
+                      onPointerDown={(e) => startImageResize(e, 't')}
+                      className="absolute -top-1.5 left-1/2 -translate-x-1/2 w-7 h-2.5 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ns-resize hover:scale-110 transition-transform"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Adjust image height bottom"
+                      onPointerDown={(e) => startImageResize(e, 'b')}
+                      className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-7 h-2.5 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ns-resize hover:scale-110 transition-transform"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Adjust image width left"
+                      onPointerDown={(e) => startImageResize(e, 'l')}
+                      className="absolute -left-1.5 top-1/2 -translate-y-1/2 w-2.5 h-7 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ew-resize hover:scale-110 transition-transform"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Adjust image width right"
+                      onPointerDown={(e) => startImageResize(e, 'r')}
+                      className="absolute -right-1.5 top-1/2 -translate-y-1/2 w-2.5 h-7 rounded-full bg-white border-[1.5px] border-purple-500/90 shadow-md cursor-ew-resize hover:scale-110 transition-transform"
+                    />
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Draggable & Resizable Text Overlay with Purple Bounding Guide Box */}
           {editState.textOverlay.text.trim() && (
@@ -1115,10 +1525,12 @@ export function MediaEditor({
                 width: `${editState.textOverlay.boxWidthPercent}%`,
                 transform: 'translate(-50%, -50%)',
               }}
-              className={`absolute cursor-move touch-none ${
-                isTextSelected
-                  ? 'z-[21] border-[1.5px] border-purple-500'
-                  : 'z-20 border border-transparent hover:border-purple-400/50'
+              className={`absolute touch-none ${
+                activeTab === 'crop'
+                  ? 'pointer-events-none z-[15] border border-transparent'
+                  : isTextSelected
+                    ? 'cursor-move z-[21] border-[1.5px] border-purple-500'
+                    : 'cursor-move z-20 border border-transparent hover:border-purple-400/50'
               }`}
             >
               {/* Text content */}
@@ -1143,7 +1555,7 @@ export function MediaEditor({
               </div>
 
               {/* 4 Corner Circle Resize Handles + 2 Side Vertical Pill Handles */}
-              {isTextSelected && (
+              {isTextSelected && activeTab !== 'crop' && (
                 <>
                   <button
                     type="button"
@@ -1488,6 +1900,49 @@ export function MediaEditor({
                     </button>
                   )}
                 </div>
+
+                {editState.imageOverlay && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-purple-200/75">
+                    <span className="tabular-nums">
+                      PNG: {Math.round(editState.imageOverlay.widthPercent)}% ×{' '}
+                      {Math.round(
+                        editState.imageOverlay.heightPercent ??
+                          editState.imageOverlay.widthPercent
+                      )}
+                      %
+                      {(editState.imageOverlay.rotationDeg ?? 0) !== 0
+                        ? ` · ${editState.imageOverlay.rotationDeg}°`
+                        : ''}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {(editState.imageOverlay.rotationDeg ?? 0) !== 0 && (
+                        <button
+                          type="button"
+                          onClick={() => updateImageOverlay({ rotationDeg: 0 })}
+                          className="text-purple-200/85 hover:text-white underline underline-offset-2"
+                        >
+                          Reset angle
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveOverlay('image');
+                          updateImageOverlay({
+                            xPercent: 50,
+                            yPercent: 50,
+                            widthPercent: 100,
+                            heightPercent: 100,
+                            rotationDeg: 0,
+                          });
+                        }}
+                        className="text-sky-300 hover:text-sky-200 underline underline-offset-2"
+                      >
+                        Fit photo
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {editState.imageOverlay && editState.imageOverlay.hasGlow && (
                   <div className="space-y-2 pt-0.5">
@@ -1894,9 +2349,14 @@ export function MediaEditor({
 
         {activeTab === 'crop' && (
           <div className="space-y-5">
-            <h2 className="text-sm font-semibold text-purple-100/90">
-              Crop & Rotate
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-purple-100/90">
+                Crop & Rotate
+              </h2>
+              <span className="text-[11px] text-purple-200/60 tabular-nums">
+                {Math.round(editState.cropBox.width)}% × {Math.round(editState.cropBox.height)}%
+              </span>
+            </div>
 
             <div className="flex flex-wrap gap-2.5">
               <button
@@ -1930,10 +2390,120 @@ export function MediaEditor({
               </button>
             </div>
 
-            <div className="space-y-2.5 pt-2 border-t border-white/10">
-              <span className="block text-xs font-semibold text-purple-200/80">
-                Aspect Ratio
-              </span>
+            {/* Smooth Custom Rotation Angle Control */}
+            <div className="space-y-2.5 pt-3 border-t border-white/10">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <label
+                  htmlFor="editor-fine-rotation"
+                  className="font-semibold text-purple-200/85"
+                >
+                  Rotate angle
+                </label>
+                <div className="flex items-center gap-2 tabular-nums">
+                  {editState.fineRotationDeg !== 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditState((prev) => ({
+                          ...prev,
+                          fineRotationDeg: 0,
+                        }))
+                      }
+                      className="text-sky-300 hover:text-sky-200 underline underline-offset-2 text-[11px]"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  <span
+                    data-testid="fine-rotation-value"
+                    className="min-w-[44px] text-right font-semibold text-white"
+                  >
+                    {editState.fineRotationDeg > 0
+                      ? `+${editState.fineRotationDeg}°`
+                      : `${editState.fineRotationDeg}°`}
+                  </span>
+                </div>
+              </div>
+
+              <input
+                id="editor-fine-rotation"
+                type="range"
+                min={-180}
+                max={180}
+                step={1}
+                aria-label="Rotate angle"
+                value={editState.fineRotationDeg}
+                onChange={(e) =>
+                  setEditState((prev) => ({
+                    ...prev,
+                    fineRotationDeg: clampFineRotation(Number(e.target.value)),
+                  }))
+                }
+                className="w-full accent-blue-500 cursor-pointer"
+              />
+
+              <div className="grid grid-cols-5 gap-1.5">
+                {[-15, -1, 0, 1, 15].map((nudge) => {
+                  const isReset = nudge === 0;
+                  return (
+                    <button
+                      key={nudge}
+                      type="button"
+                      onClick={() =>
+                        setEditState((prev) => ({
+                          ...prev,
+                          fineRotationDeg: isReset
+                            ? 0
+                            : clampFineRotation(prev.fineRotationDeg + nudge),
+                        }))
+                      }
+                      aria-label={
+                        isReset
+                          ? 'Reset angle to 0 degrees'
+                          : `Rotate angle by ${nudge > 0 ? `+${nudge}` : nudge} degrees`
+                      }
+                      className="h-8 rounded-full bg-white/10 hover:bg-blue-600/80 border border-white/15 text-[11px] font-semibold text-purple-50 transition-colors tabular-nums"
+                    >
+                      {isReset ? '0°' : nudge > 0 ? `+${nudge}°` : `${nudge}°`}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {editState.rotationDeg !== 0 && (
+                <p className="text-[11px] text-purple-200/55 tabular-nums">
+                  Total rotation: {totalRotationDeg}°
+                </p>
+              )}
+            </div>
+
+            {/* Freeform Crop Controls */}
+            <div className="space-y-2.5 pt-3 border-t border-white/10">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-purple-200/85">
+                  Aspect Ratio
+                </span>
+                {hasCustomCrop && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditState((prev) => ({
+                        ...prev,
+                        cropAspect: 'original',
+                        cropBox: { ...FULL_CROP_BOX },
+                      }))
+                    }
+                    className="text-[11px] text-sky-300 hover:text-sky-200 underline underline-offset-2"
+                  >
+                    Reset crop
+                  </button>
+                )}
+              </div>
+
+              <p className="text-[11px] text-purple-200/60 leading-snug">
+                Drag corners, edges, or the box on the image to crop freely.
+              </p>
+
               <div className="grid grid-cols-2 gap-2.5">
                 {CROP_ASPECTS.map((aspect) => {
                   const active = editState.cropAspect === aspect.id;
@@ -1941,12 +2511,23 @@ export function MediaEditor({
                     <button
                       key={aspect.id}
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        const rect = previewRef.current?.getBoundingClientRect();
+                        const refW =
+                          naturalMediaSize?.width || rect?.width || 4;
+                        const refH =
+                          naturalMediaSize?.height || rect?.height || 3;
+                        const nextBox = computeCropBoxForAspect(
+                          refW,
+                          refH,
+                          aspect.id
+                        );
                         setEditState((prev) => ({
                           ...prev,
                           cropAspect: aspect.id,
-                        }))
-                      }
+                          cropBox: nextBox,
+                        }));
+                      }}
                       aria-pressed={active}
                       className={`${BLUE_PILL_BASE} h-10 px-3 text-xs font-semibold ${
                         active

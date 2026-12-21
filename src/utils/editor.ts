@@ -33,25 +33,64 @@ export interface TextOverlayState {
   boxWidthPercent: number;
 }
 
+export type ImageResizeHandle =
+  | 'tl'
+  | 'tr'
+  | 'bl'
+  | 'br'
+  | 't'
+  | 'b'
+  | 'l'
+  | 'r';
+
 export interface ImageOverlayState {
   dataUrl: string;
   xPercent: number;
   yPercent: number;
   widthPercent: number;
+  heightPercent?: number;
+  rotationDeg?: number;
   naturalWidth: number;
   naturalHeight: number;
   hasGlow: boolean;
   glowColor: string;
 }
 
+export interface CropBoxPercent {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type CropHandle =
+  | 'move'
+  | 'n'
+  | 's'
+  | 'e'
+  | 'w'
+  | 'nw'
+  | 'ne'
+  | 'sw'
+  | 'se';
+
+export const FULL_CROP_BOX: CropBoxPercent = {
+  x: 0,
+  y: 0,
+  width: 100,
+  height: 100,
+};
+
 export interface MediaEditState {
   zoom: number;
   rotationDeg: number;
+  fineRotationDeg: number; // -180..180 smooth arbitrary angle
   flipX: boolean;
   filterPreset: EditorFilterPreset;
   brightness: number; // 100 = normal
   contrast: number; // 100 = normal
   cropAspect: CropAspectPreset;
+  cropBox: CropBoxPercent;
   textOverlay: TextOverlayState;
   imageOverlay: ImageOverlayState | null;
 }
@@ -160,11 +199,13 @@ export function createInitialEditState(): MediaEditState {
   return {
     zoom: 1,
     rotationDeg: 0,
+    fineRotationDeg: 0,
     flipX: false,
     filterPreset: 'none',
     brightness: 100,
     contrast: 100,
     cropAspect: 'original',
+    cropBox: { ...FULL_CROP_BOX },
     textOverlay: {
       text: '',
       fontId: 'sans',
@@ -247,7 +288,102 @@ export function clampBoxWidth(widthPercent: number): number {
 }
 
 export function clampImageWidthPercent(widthPercent: number): number {
-  return Math.min(92, Math.max(8, Math.round(widthPercent * 10) / 10));
+  if (!Number.isFinite(widthPercent)) return 20;
+  return Math.min(250, Math.max(6, Math.round(widthPercent * 10) / 10));
+}
+
+export function clampImageHeightPercent(heightPercent: number): number {
+  if (!Number.isFinite(heightPercent)) return 20;
+  return Math.min(250, Math.max(6, Math.round(heightPercent * 10) / 10));
+}
+
+export function clampImagePositionPercent(val: number): number {
+  if (!Number.isFinite(val)) return 50;
+  return Math.min(130, Math.max(-30, Math.round(val * 10) / 10));
+}
+
+export function clampImageRotationDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  let normalized = Math.round(deg) % 360;
+  if (normalized > 180) normalized -= 360;
+  if (normalized < -180) normalized += 360;
+  return normalized;
+}
+
+export function resizeImageOverlay(params: {
+  origX: number;
+  origY: number;
+  origWidthPct: number;
+  origHeightPct: number;
+  rotationDeg: number;
+  handle: ImageResizeHandle;
+  dxPx: number;
+  dyPx: number;
+  previewW: number;
+  previewH: number;
+}): {
+  xPercent: number;
+  yPercent: number;
+  widthPercent: number;
+  heightPercent: number;
+} {
+  const {
+    origX,
+    origY,
+    origWidthPct,
+    origHeightPct,
+    rotationDeg,
+    handle,
+    dxPx,
+    dyPx,
+    previewW,
+    previewH,
+  } = params;
+
+  const safeW = Math.max(1, previewW);
+  const safeH = Math.max(1, previewH);
+  const rad = (rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  // Project pointer delta into the overlay's local unrotated axes (in px)
+  const localDxPx = dxPx * cos + dyPx * sin;
+  const localDyPx = -dxPx * sin + dyPx * cos;
+
+  const origWPx = (origWidthPct / 100) * safeW;
+  const origHPx = (origHeightPct / 100) * safeH;
+  const minWPx = (6 / 100) * safeW;
+  const maxWPx = (250 / 100) * safeW;
+  const minHPx = (6 / 100) * safeH;
+  const maxHPx = (250 / 100) * safeH;
+
+  let dirX = 0;
+  let dirY = 0;
+  if (handle.includes('l')) dirX = -1;
+  if (handle.includes('r')) dirX = 1;
+  if (handle.includes('t')) dirY = -1;
+  if (handle.includes('b')) dirY = 1;
+
+  const targetWPx = origWPx + dirX * localDxPx;
+  const targetHPx = origHPx + dirY * localDyPx;
+  const nextWPx = Math.min(maxWPx, Math.max(minWPx, targetWPx));
+  const nextHPx = Math.min(maxHPx, Math.max(minHPx, targetHPx));
+
+  const actualDeltaWPx = nextWPx - origWPx;
+  const actualDeltaHPx = nextHPx - origHPx;
+
+  // Shift center by half the actual growth along local axes so opposite edge stays pinned
+  const localShiftX = (dirX * actualDeltaWPx) / 2;
+  const localShiftY = (dirY * actualDeltaHPx) / 2;
+  const worldShiftXPx = localShiftX * cos - localShiftY * sin;
+  const worldShiftYPx = localShiftX * sin + localShiftY * cos;
+
+  return {
+    xPercent: clampImagePositionPercent(origX + (worldShiftXPx / safeW) * 100),
+    yPercent: clampImagePositionPercent(origY + (worldShiftYPx / safeH) * 100),
+    widthPercent: clampImageWidthPercent((nextWPx / safeW) * 100),
+    heightPercent: clampImageHeightPercent((nextHPx / safeH) * 100),
+  };
 }
 
 export function clampPositionPercent(val: number): number {
@@ -292,6 +428,146 @@ export function stepZoom(current: number, delta: number): number {
 
 export function rotateNext90(currentDeg: number): number {
   return (currentDeg + 90) % 360;
+}
+
+export function clampFineRotation(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  return Math.min(180, Math.max(-180, Math.round(deg)));
+}
+
+export function getTotalRotationDeg(
+  state: Pick<MediaEditState, 'rotationDeg' | 'fineRotationDeg'>
+): number {
+  return state.rotationDeg + state.fineRotationDeg;
+}
+
+export function isFullCropBox(box: CropBoxPercent): boolean {
+  return (
+    Math.abs(box.x) < 0.25 &&
+    Math.abs(box.y) < 0.25 &&
+    Math.abs(box.width - 100) < 0.25 &&
+    Math.abs(box.height - 100) < 0.25
+  );
+}
+
+export function clampCropBox(
+  box: CropBoxPercent,
+  minSize: number = 10
+): CropBoxPercent {
+  const safeMin = Math.max(5, Math.min(50, minSize));
+  const width = Math.min(100, Math.max(safeMin, box.width));
+  const height = Math.min(100, Math.max(safeMin, box.height));
+  const x = Math.min(100 - width, Math.max(0, box.x));
+  const y = Math.min(100 - height, Math.max(0, box.y));
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  return {
+    x: round1(x),
+    y: round1(y),
+    width: round1(width),
+    height: round1(height),
+  };
+}
+
+export function resizeCropBox(
+  orig: CropBoxPercent,
+  handle: CropHandle,
+  dxPct: number,
+  dyPct: number,
+  minSize: number = 10
+): CropBoxPercent {
+  const safeMin = Math.max(5, Math.min(50, minSize));
+  let left = orig.x;
+  let top = orig.y;
+  let right = orig.x + orig.width;
+  let bottom = orig.y + orig.height;
+
+  if (handle === 'move') {
+    const nx = Math.min(100 - orig.width, Math.max(0, orig.x + dxPct));
+    const ny = Math.min(100 - orig.height, Math.max(0, orig.y + dyPct));
+    return clampCropBox({ x: nx, y: ny, width: orig.width, height: orig.height }, safeMin);
+  }
+
+  if (handle.includes('w')) {
+    left = Math.min(right - safeMin, Math.max(0, orig.x + dxPct));
+  }
+  if (handle.includes('e')) {
+    right = Math.max(left + safeMin, Math.min(100, orig.x + orig.width + dxPct));
+  }
+  if (handle.includes('n')) {
+    top = Math.min(bottom - safeMin, Math.max(0, orig.y + dyPct));
+  }
+  if (handle.includes('s')) {
+    bottom = Math.max(top + safeMin, Math.min(100, orig.y + orig.height + dyPct));
+  }
+
+  return clampCropBox(
+    {
+      x: left,
+      y: top,
+      width: right - left,
+      height: bottom - top,
+    },
+    safeMin
+  );
+}
+
+export function computeCropBoxForAspect(
+  naturalWidth: number,
+  naturalHeight: number,
+  aspect: CropAspectPreset
+): CropBoxPercent {
+  const aspectMeta = CROP_ASPECTS.find((a) => a.id === aspect);
+  if (!aspectMeta || aspectMeta.ratio === null || naturalWidth <= 0 || naturalHeight <= 0) {
+    return { ...FULL_CROP_BOX };
+  }
+  const targetRatio = aspectMeta.ratio;
+  const currentRatio = naturalWidth / naturalHeight;
+  if (currentRatio > targetRatio) {
+    const wPct = (targetRatio / currentRatio) * 100;
+    return clampCropBox({
+      x: (100 - wPct) / 2,
+      y: 0,
+      width: wPct,
+      height: 100,
+    });
+  }
+  const hPct = (currentRatio / targetRatio) * 100;
+  return clampCropBox({
+    x: 0,
+    y: (100 - hPct) / 2,
+    width: 100,
+    height: hPct,
+  });
+}
+
+export function computeExportCropRect(
+  width: number,
+  height: number,
+  cropBox: CropBoxPercent
+): { sx: number; sy: number; sw: number; sh: number } {
+  const safe = clampCropBox(cropBox);
+  const sx = Math.round((safe.x / 100) * width);
+  const sy = Math.round((safe.y / 100) * height);
+  const sw = Math.max(1, Math.min(width - sx, Math.round((safe.width / 100) * width)));
+  const sh = Math.max(1, Math.min(height - sy, Math.round((safe.height / 100) * height)));
+  return { sx, sy, sw, sh };
+}
+
+export function computeRotatedBoundingBox(
+  width: number,
+  height: number,
+  angleDeg: number
+): { width: number; height: number } {
+  if (width <= 0 || height <= 0) {
+    return { width: 1, height: 1 };
+  }
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  return {
+    width: Math.max(1, Math.round(width * cos + height * sin)),
+    height: Math.max(1, Math.round(width * sin + height * cos)),
+  };
 }
 
 export function cycleFont(current: EditorFontId): EditorFontId {
@@ -401,15 +677,27 @@ export function computeExportImageOverlayRect(params: {
   xPercent: number;
   yPercent: number;
   widthPercent: number;
+  heightPercent?: number;
+  rotationDeg?: number;
   naturalWidth: number;
   naturalHeight: number;
   outW: number;
   outH: number;
-}): { x: number; y: number; width: number; height: number; cx: number; cy: number } {
+}): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+  rotationDeg: number;
+} {
   const {
     xPercent,
     yPercent,
     widthPercent,
+    heightPercent,
+    rotationDeg = 0,
     naturalWidth,
     naturalHeight,
     outW,
@@ -419,7 +707,10 @@ export function computeExportImageOverlayRect(params: {
   const width = Math.max(1, (clampImageWidthPercent(widthPercent) / 100) * outW);
   const aspect =
     naturalWidth > 0 && naturalHeight > 0 ? naturalHeight / naturalWidth : 1;
-  const height = Math.max(1, width * aspect);
+  const height =
+    typeof heightPercent === 'number' && Number.isFinite(heightPercent)
+      ? Math.max(1, (clampImageHeightPercent(heightPercent) / 100) * outH)
+      : Math.max(1, width * aspect);
   const cx = (xPercent / 100) * outW;
   const cy = (yPercent / 100) * outH;
   return {
@@ -429,6 +720,7 @@ export function computeExportImageOverlayRect(params: {
     height,
     cx,
     cy,
+    rotationDeg: clampImageRotationDeg(rotationDeg),
   };
 }
 
@@ -436,11 +728,13 @@ export function hasPendingEdits(state: MediaEditState): boolean {
   return (
     state.zoom !== 1 ||
     state.rotationDeg !== 0 ||
+    state.fineRotationDeg !== 0 ||
     state.flipX ||
     state.filterPreset !== 'none' ||
     state.brightness !== 100 ||
     state.contrast !== 100 ||
     state.cropAspect !== 'original' ||
+    !isFullCropBox(state.cropBox) ||
     state.textOverlay.text.trim().length > 0 ||
     Boolean(state.imageOverlay)
   );
