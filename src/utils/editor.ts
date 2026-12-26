@@ -1,4 +1,4 @@
-export type EditorTab = 'text' | 'filters' | 'crop';
+export type EditorTab = 'text' | 'filters' | 'crop' | 'blur';
 
 export type EditorFilterPreset =
   | 'none'
@@ -81,6 +81,30 @@ export const FULL_CROP_BOX: CropBoxPercent = {
   height: 100,
 };
 
+export type BlurBrushMode = 'blur' | 'erase';
+
+export interface BlurPoint {
+  x: number; // normalized 0..1 across preview width
+  y: number; // normalized 0..1 across preview height
+}
+
+export interface BlurStroke {
+  id: string;
+  points: BlurPoint[];
+  sizePercent: number; // brush diameter % of shorter dimension (2..30)
+  mode: BlurBrushMode;
+}
+
+export const BLUR_QUALITY_PRESETS: ReadonlyArray<{
+  label: string;
+  value: number;
+}> = [
+  { label: 'Soft', value: 10 },
+  { label: 'Medium', value: 20 },
+  { label: 'Strong', value: 34 },
+  { label: 'Max', value: 48 },
+] as const;
+
 export interface MediaEditState {
   zoom: number;
   rotationDeg: number;
@@ -91,6 +115,8 @@ export interface MediaEditState {
   contrast: number; // 100 = normal
   cropAspect: CropAspectPreset;
   cropBox: CropBoxPercent;
+  blurStrength: number; // 4..48 blur quality/intensity
+  blurStrokes: BlurStroke[];
   textOverlay: TextOverlayState;
   imageOverlay: ImageOverlayState | null;
 }
@@ -206,6 +232,8 @@ export function createInitialEditState(): MediaEditState {
     contrast: 100,
     cropAspect: 'original',
     cropBox: { ...FULL_CROP_BOX },
+    blurStrength: 20,
+    blurStrokes: [],
     textOverlay: {
       text: '',
       fontId: 'sans',
@@ -308,6 +336,41 @@ export function clampImageRotationDeg(deg: number): number {
   if (normalized > 180) normalized -= 360;
   if (normalized < -180) normalized += 360;
   return normalized;
+}
+
+export function clampBlurSize(size: number): number {
+  if (!Number.isFinite(size)) return 10;
+  return Math.min(30, Math.max(2, Math.round(size)));
+}
+
+export function clampBlurStrength(strength: number): number {
+  if (!Number.isFinite(strength)) return 20;
+  return Math.min(48, Math.max(4, Math.round(strength)));
+}
+
+export function clampBlurPoint(point: BlurPoint): BlurPoint {
+  return {
+    x: Math.min(1, Math.max(0, Number.isFinite(point.x) ? point.x : 0)),
+    y: Math.min(1, Math.max(0, Number.isFinite(point.y) ? point.y : 0)),
+  };
+}
+
+export function getBlurBrushRadiusPx(
+  sizePercent: number,
+  width: number,
+  height: number
+): number {
+  const minDim = Math.max(1, Math.min(width, height));
+  return Math.max(3, ((clampBlurSize(sizePercent) / 100) * minDim) / 2);
+}
+
+export function getEffectiveBlurPx(
+  strength: number,
+  width: number,
+  height: number
+): number {
+  const minDim = Math.max(1, Math.min(width, height));
+  return Math.max(2, (clampBlurStrength(strength) / 560) * minDim);
 }
 
 export function resizeImageOverlay(params: {
@@ -735,6 +798,7 @@ export function hasPendingEdits(state: MediaEditState): boolean {
     state.contrast !== 100 ||
     state.cropAspect !== 'original' ||
     !isFullCropBox(state.cropBox) ||
+    state.blurStrokes.length > 0 ||
     state.textOverlay.text.trim().length > 0 ||
     Boolean(state.imageOverlay)
   );

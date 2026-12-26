@@ -5,6 +5,9 @@ import {
   buildCssFilterString,
   buildImageGlowFilter,
   buildTextGlowShadow,
+  clampBlurPoint,
+  clampBlurSize,
+  clampBlurStrength,
   clampBoxWidth,
   clampCropBox,
   clampFineRotation,
@@ -23,6 +26,8 @@ import {
   containsUrduOrArabic,
   createInitialEditState,
   cycleFont,
+  getBlurBrushRadiusPx,
+  getEffectiveBlurPx,
   getTotalRotationDeg,
   hasPendingEdits,
   hexToRgba,
@@ -314,3 +319,34 @@ test('fine rotation helpers clamp to [-180, 180], sum with 90-degree turns, and 
   state.fineRotationDeg = 7;
   assert.equal(hasPendingEdits(state), true);
 });
+
+test('blur brush helpers clamp size, strength, points, scale blur radius/quality, and flag pending edits', () => {
+  assert.equal(clampBlurSize(0), 2);
+  assert.equal(clampBlurSize(50), 30);
+  assert.equal(clampBlurSize(12.4), 12);
+
+  assert.equal(clampBlurStrength(1), 4);
+  assert.equal(clampBlurStrength(90), 48);
+  assert.equal(clampBlurStrength(28.6), 29);
+
+  assert.deepEqual(clampBlurPoint({ x: -0.2, y: 1.4 }), { x: 0, y: 1 });
+  assert.deepEqual(clampBlurPoint({ x: 0.35, y: 0.65 }), { x: 0.35, y: 0.65 });
+
+  assert.equal(getBlurBrushRadiusPx(10, 800, 600), 30);
+  assert.equal(getEffectiveBlurPx(20, 560, 560), 20);
+  assert.equal(getEffectiveBlurPx(20, 1120, 1120), 40);
+
+  const state = createInitialEditState();
+  assert.equal(state.blurStrength, 20);
+  assert.equal(state.blurStrokes.length, 0);
+  assert.equal(hasPendingEdits(state), false);
+
+  state.blurStrokes.push({
+    id: 'b1',
+    points: [{ x: 0.5, y: 0.5 }],
+    sizePercent: 12,
+    mode: 'blur',
+  });
+  assert.equal(hasPendingEdits(state), true);
+});
+

@@ -4,13 +4,16 @@ import {
   Check,
   Copy,
   Crop,
+  Eraser,
   FlipHorizontal,
   Image as ImageIcon,
   MoreVertical,
+  Paintbrush,
   Plus,
   RotateCw,
   Sparkles,
   Type,
+  Undo2,
   X,
   ZoomIn,
   ZoomOut,
@@ -26,9 +29,13 @@ import {
 } from '../utils/clipboard';
 import {
   addCustomColorToList,
+  BLUR_QUALITY_PRESETS,
   buildCssFilterString,
   buildImageGlowFilter,
   buildTextGlowShadow,
+  clampBlurPoint,
+  clampBlurSize,
+  clampBlurStrength,
   clampBoxWidth,
   clampCropBox,
   clampFineRotation,
@@ -50,6 +57,8 @@ import {
   EXTRA_COLOR_SUGGESTIONS,
   FILTER_PRESETS,
   FULL_CROP_BOX,
+  getBlurBrushRadiusPx,
+  getEffectiveBlurPx,
   getFontMeta,
   getTotalRotationDeg,
   GLOW_COLORS,
@@ -63,6 +72,8 @@ import {
   stepZoom,
   TEXT_COLORS,
   wrapTextLines,
+  type BlurBrushMode,
+  type BlurStroke,
   type CropBoxPercent,
   type CropHandle,
   type EditorFontId,
@@ -87,6 +98,97 @@ const PURPLE_PILL_CLASS =
 
 const BLUE_PILL_BASE =
   'inline-flex items-center justify-center rounded-full bg-gradient-to-b from-blue-400 via-blue-600 to-blue-800 border text-white shadow-[0_6px_18px_rgba(29,78,216,0.45),inset_0_1px_1px_rgba(255,255,255,0.45)] hover:brightness-110 active:scale-95 transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white';
+
+function drawBlurMask(
+  maskCtx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  strokes: readonly BlurStroke[]
+) {
+  maskCtx.clearRect(0, 0, width, height);
+  for (const stroke of strokes) {
+    if (stroke.points.length === 0) continue;
+    const radius = getBlurBrushRadiusPx(stroke.sizePercent, width, height);
+    const featherPx = Math.max(3, radius * 0.42);
+    const coreRadius = Math.max(2, radius * 0.78);
+    maskCtx.save();
+    maskCtx.globalCompositeOperation =
+      stroke.mode === 'erase' ? 'destination-out' : 'source-over';
+    maskCtx.filter = `blur(${featherPx.toFixed(1)}px)`;
+    maskCtx.fillStyle = '#ffffff';
+    maskCtx.strokeStyle = '#ffffff';
+    maskCtx.lineCap = 'round';
+    maskCtx.lineJoin = 'round';
+    maskCtx.lineWidth = coreRadius * 2;
+
+    if (stroke.points.length === 1) {
+      const p = stroke.points[0];
+      maskCtx.beginPath();
+      maskCtx.arc(p.x * width, p.y * height, coreRadius, 0, Math.PI * 2);
+      maskCtx.fill();
+    } else {
+      maskCtx.beginPath();
+      maskCtx.moveTo(stroke.points[0].x * width, stroke.points[0].y * height);
+      for (let i = 1; i < stroke.points.length; i += 1) {
+        maskCtx.lineTo(stroke.points[i].x * width, stroke.points[i].y * height);
+      }
+      maskCtx.stroke();
+    }
+    maskCtx.restore();
+  }
+}
+
+function buildBlurredPhotoCanvas(
+  baseCanvas: HTMLCanvasElement,
+  blurStrength: number
+): HTMLCanvasElement {
+  const w = Math.max(1, baseCanvas.width);
+  const h = Math.max(1, baseCanvas.height);
+  const blurPx = getEffectiveBlurPx(blurStrength, w, h);
+  const pad = Math.ceil(blurPx * 2);
+
+  const blurredCanvas = document.createElement('canvas');
+  blurredCanvas.width = w;
+  blurredCanvas.height = h;
+  const bCtx = blurredCanvas.getContext('2d');
+  if (!bCtx) return blurredCanvas;
+
+  bCtx.save();
+  bCtx.filter = `blur(${blurPx.toFixed(1)}px)`;
+  // Slightly overscaled background draw prevents transparent dark halos at photo edges
+  bCtx.drawImage(baseCanvas, -pad, -pad, w + pad * 2, h + pad * 2);
+  bCtx.drawImage(baseCanvas, 0, 0, w, h);
+  bCtx.restore();
+  return blurredCanvas;
+}
+
+function applyBlurStrokesToCanvas(
+  targetCtx: CanvasRenderingContext2D,
+  baseCanvas: HTMLCanvasElement,
+  strokes: readonly BlurStroke[],
+  blurStrength: number
+) {
+  if (strokes.length === 0) return;
+  const w = baseCanvas.width;
+  const h = baseCanvas.height;
+  if (w <= 0 || h <= 0) return;
+
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = w;
+  maskCanvas.height = h;
+  const maskCtx = maskCanvas.getContext('2d');
+  if (!maskCtx) return;
+
+  drawBlurMask(maskCtx, w, h, strokes);
+  const blurredCanvas = buildBlurredPhotoCanvas(baseCanvas, blurStrength);
+
+  maskCtx.save();
+  maskCtx.globalCompositeOperation = 'source-in';
+  maskCtx.drawImage(blurredCanvas, 0, 0);
+  maskCtx.restore();
+
+  targetCtx.drawImage(maskCanvas, 0, 0);
+}
 
 async function renderEditedImageToBlob(
   imageUrl: string,
@@ -119,8 +221,11 @@ async function renderEditedImageToBlob(
   let overlayStageScaleX = 1;
   let overlayStageScaleY = 1;
 
-  if (fullCrop) {
-    // Preserve every corner when rotating without a custom crop box
+  const hasBlurStrokes = edit.blurStrokes.length > 0;
+  const useStageExport = !fullCrop || (hasBlurStrokes && totalRotationDeg % 90 !== 0);
+
+  if (!useStageExport) {
+    // Preserve every corner when rotating without a custom crop box or angled blur stage
     const bbox = computeRotatedBoundingBox(natW, natH, totalRotationDeg);
     const scale = Math.min(1, maxDim / Math.max(bbox.width, bbox.height));
     outW = Math.max(1, Math.round(bbox.width * scale));
@@ -150,13 +255,19 @@ async function renderEditedImageToBlob(
     const drawH = natH * scale;
     ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
     ctx.restore();
+
+    if (hasBlurStrokes) {
+      applyBlurStrokesToCanvas(ctx, canvas, edit.blurStrokes, edit.blurStrength);
+    }
   } else {
-    // WYSIWYG stage matching previewRef aspect, then slice exact cropBox
+    // WYSIWYG stage matching previewRef aspect, apply blur, then slice exact cropBox
     const refW = previewSize?.width && previewSize.width > 0 ? previewSize.width : natW;
     const refH = previewSize?.height && previewSize.height > 0 ? previewSize.height : natH;
     const stageBaseW = natW;
     const stageBaseH = Math.max(1, Math.round(natW * (refH / refW)));
-    const cropRect = computeExportCropRect(stageBaseW, stageBaseH, edit.cropBox);
+    const cropRect = fullCrop
+      ? { sx: 0, sy: 0, sw: stageBaseW, sh: stageBaseH }
+      : computeExportCropRect(stageBaseW, stageBaseH, edit.cropBox);
     const cropScale = Math.min(1, maxDim / Math.max(cropRect.sw, cropRect.sh));
 
     const stageW = Math.max(1, Math.round(stageBaseW * cropScale));
@@ -186,7 +297,13 @@ async function renderEditedImageToBlob(
     stageCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
     stageCtx.restore();
 
-    const scaledCrop = computeExportCropRect(stageW, stageH, edit.cropBox);
+    if (hasBlurStrokes) {
+      applyBlurStrokesToCanvas(stageCtx, stageCanvas, edit.blurStrokes, edit.blurStrength);
+    }
+
+    const scaledCrop = fullCrop
+      ? { sx: 0, sy: 0, sw: stageW, sh: stageH }
+      : computeExportCropRect(stageW, stageH, edit.cropBox);
     outW = scaledCrop.sw;
     outH = scaledCrop.sh;
 
@@ -406,6 +523,10 @@ export function MediaEditor({
         cropBox: initialVideoEdit.cropBox
           ? clampCropBox(initialVideoEdit.cropBox)
           : { ...FULL_CROP_BOX },
+        blurStrength: clampBlurStrength(initialVideoEdit.blurStrength ?? 20),
+        blurStrokes: Array.isArray(initialVideoEdit.blurStrokes)
+          ? initialVideoEdit.blurStrokes
+          : [],
       };
     }
     return defaults;
@@ -479,7 +600,23 @@ export function MediaEditor({
     width: number;
     height: number;
   } | null>(null);
+  const [blurBrushMode, setBlurBrushMode] = useState<BlurBrushMode>('blur');
+  const [blurBrushSize, setBlurBrushSize] = useState<number>(10);
+  const [isPaintingBlur, setIsPaintingBlur] = useState(false);
+  const [brushCursor, setBrushCursor] = useState<{
+    x: number;
+    y: number;
+    diameterPx: number;
+  } | null>(null);
+  const [loadedBaseImg, setLoadedBaseImg] = useState<HTMLImageElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
+  const blurOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurMaskCacheRef = useRef<HTMLCanvasElement | null>(null);
+  const blurStageBaseRef = useRef<HTMLCanvasElement | null>(null);
+  const blurStageBlurredRef = useRef<HTMLCanvasElement | null>(null);
+  const blurStageKeyRef = useRef<string>('');
+  const blurBlurredKeyRef = useRef<string>('');
+  const activeBlurStrokeIdRef = useRef<string | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const isTextSelected = activeOverlay === 'text';
@@ -505,6 +642,180 @@ export function MediaEditor({
 
   const totalRotationDeg = getTotalRotationDeg(editState);
   const hasCustomCrop = !isFullCropBox(editState.cropBox);
+
+  // Sync live Gaussian blur overlay canvas with cached base & blurred stage canvases
+  useEffect(() => {
+    const outCanvas = blurOverlayCanvasRef.current;
+    if (!outCanvas) return;
+    if (entry.mediaType === 'video' || editState.blurStrokes.length === 0 || !loadedBaseImg) {
+      const ctx = outCanvas.getContext('2d');
+      ctx?.clearRect(0, 0, outCanvas.width, outCanvas.height);
+      return;
+    }
+
+    const rect = previewRef.current?.getBoundingClientRect();
+    const dispW = rect?.width || loadedBaseImg.naturalWidth || 500;
+    const dispH = rect?.height || loadedBaseImg.naturalHeight || 500;
+    const scale = Math.min(1, 900 / Math.max(dispW, dispH));
+    const stageW = Math.max(1, Math.round(dispW * scale));
+    const stageH = Math.max(1, Math.round(dispH * scale));
+
+    if (outCanvas.width !== stageW || outCanvas.height !== stageH) {
+      outCanvas.width = stageW;
+      outCanvas.height = stageH;
+    }
+
+    const stageKey = [
+      loadedBaseImg.src,
+      stageW,
+      stageH,
+      editState.zoom,
+      totalRotationDeg,
+      editState.flipX ? 1 : 0,
+      cssFilter,
+    ].join('|');
+
+    if (blurStageKeyRef.current !== stageKey || !blurStageBaseRef.current) {
+      const base = document.createElement('canvas');
+      base.width = stageW;
+      base.height = stageH;
+      const bCtx = base.getContext('2d');
+      if (bCtx) {
+        const natW = loadedBaseImg.naturalWidth || 1;
+        const natH = loadedBaseImg.naturalHeight || 1;
+        const fitScale = Math.min(stageW / natW, stageH / natH);
+        const drawW = natW * fitScale * editState.zoom;
+        const drawH = natH * fitScale * editState.zoom;
+        bCtx.save();
+        bCtx.fillStyle = '#000000';
+        bCtx.fillRect(0, 0, stageW, stageH);
+        bCtx.filter = cssFilter;
+        bCtx.translate(stageW / 2, stageH / 2);
+        bCtx.rotate((totalRotationDeg * Math.PI) / 180);
+        if (editState.flipX) {
+          bCtx.scale(-1, 1);
+        }
+        bCtx.drawImage(loadedBaseImg, -drawW / 2, -drawH / 2, drawW, drawH);
+        bCtx.restore();
+      }
+      blurStageBaseRef.current = base;
+      blurStageKeyRef.current = stageKey;
+      blurBlurredKeyRef.current = '';
+    }
+
+    const blurKey = `${stageKey}|${editState.blurStrength}`;
+    if (blurBlurredKeyRef.current !== blurKey || !blurStageBlurredRef.current) {
+      blurStageBlurredRef.current = buildBlurredPhotoCanvas(
+        blurStageBaseRef.current,
+        editState.blurStrength
+      );
+      blurBlurredKeyRef.current = blurKey;
+    }
+
+    let maskCanvas = blurMaskCacheRef.current;
+    if (!maskCanvas) {
+      maskCanvas = document.createElement('canvas');
+      blurMaskCacheRef.current = maskCanvas;
+    }
+    if (maskCanvas.width !== stageW || maskCanvas.height !== stageH) {
+      maskCanvas.width = stageW;
+      maskCanvas.height = stageH;
+    }
+    const maskCtx = maskCanvas.getContext('2d');
+    const outCtx = outCanvas.getContext('2d');
+    if (!maskCtx || !outCtx) return;
+
+    drawBlurMask(maskCtx, stageW, stageH, editState.blurStrokes);
+    maskCtx.save();
+    maskCtx.globalCompositeOperation = 'source-in';
+    maskCtx.drawImage(blurStageBlurredRef.current, 0, 0);
+    maskCtx.restore();
+
+    outCtx.clearRect(0, 0, stageW, stageH);
+    outCtx.drawImage(maskCanvas, 0, 0);
+  }, [
+    entry.mediaType,
+    editState.blurStrokes,
+    editState.blurStrength,
+    editState.zoom,
+    editState.flipX,
+    totalRotationDeg,
+    cssFilter,
+    loadedBaseImg,
+  ]);
+
+  const getNormalizedBlurPoint = (clientX: number, clientY: number) => {
+    const rect = previewRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return { point: { x: 0.5, y: 0.5 }, localX: 0, localY: 0, diameterPx: 40 };
+    }
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    const point = clampBlurPoint({
+      x: localX / rect.width,
+      y: localY / rect.height,
+    });
+    const diameterPx =
+      getBlurBrushRadiusPx(blurBrushSize, rect.width, rect.height) * 2;
+    return { point, localX, localY, diameterPx };
+  };
+
+  const handleBlurPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (entry.mediaType === 'video') return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    const { point, localX, localY, diameterPx } = getNormalizedBlurPoint(
+      e.clientX,
+      e.clientY
+    );
+    setBrushCursor({ x: localX, y: localY, diameterPx });
+    const id = `blur-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    activeBlurStrokeIdRef.current = id;
+    setIsPaintingBlur(true);
+    setEditState((prev) => ({
+      ...prev,
+      blurStrokes: [
+        ...prev.blurStrokes,
+        {
+          id,
+          points: [point],
+          sizePercent: clampBlurSize(blurBrushSize),
+          mode: blurBrushMode,
+        },
+      ],
+    }));
+  };
+
+  const handleBlurPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const { point, localX, localY, diameterPx } = getNormalizedBlurPoint(
+      e.clientX,
+      e.clientY
+    );
+    setBrushCursor({ x: localX, y: localY, diameterPx });
+    if (!isPaintingBlur || !activeBlurStrokeIdRef.current) return;
+    const targetId = activeBlurStrokeIdRef.current;
+    setEditState((prev) => {
+      const last = prev.blurStrokes[prev.blurStrokes.length - 1];
+      if (!last || last.id !== targetId) return prev;
+      const lastPt = last.points[last.points.length - 1];
+      if (lastPt && Math.hypot(point.x - lastPt.x, point.y - lastPt.y) < 0.004) {
+        return prev;
+      }
+      const nextLast: BlurStroke = {
+        ...last,
+        points: [...last.points, point],
+      };
+      return {
+        ...prev,
+        blurStrokes: [...prev.blurStrokes.slice(0, -1), nextLast],
+      };
+    });
+  };
+
+  const handleBlurPointerUp = () => {
+    setIsPaintingBlur(false);
+    activeBlurStrokeIdRef.current = null;
+  };
 
   const updateTextOverlay = (
     patch: Partial<MediaEditState['textOverlay']>
@@ -1021,6 +1332,20 @@ export function MediaEditor({
 
         <button
           type="button"
+          onClick={() => setActiveTab('blur')}
+          aria-label="Blur brush"
+          aria-pressed={activeTab === 'blur'}
+          className={`${BLUE_PILL_BASE} w-11 sm:w-12 h-9 ${
+            activeTab === 'blur'
+              ? 'border-white ring-2 ring-sky-300/60'
+              : 'border-white/25'
+          }`}
+        >
+          <Paintbrush className="w-4 h-4 stroke-[2.2]" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveTab('crop')}
           aria-label="Crop and rotate"
           aria-pressed={activeTab === 'crop'}
@@ -1092,6 +1417,7 @@ export function MediaEditor({
                   src={resolvedMediaUrl || undefined}
                   alt={entry.title}
                   draggable={false}
+                  crossOrigin="anonymous"
                   referrerPolicy="no-referrer"
                   onLoad={(e) => {
                     const el = e.currentTarget;
@@ -1101,12 +1427,60 @@ export function MediaEditor({
                         height: el.naturalHeight,
                       });
                     }
+                    setLoadedBaseImg(el);
                   }}
                   className="max-h-[54vh] lg:max-h-[82vh] max-w-full object-contain select-none"
                 />
               )}
             </div>
           </div>
+
+          {/* Live Gaussian blur overlay canvas */}
+          {entry.mediaType !== 'video' && (
+            <canvas
+              ref={blurOverlayCanvasRef}
+              data-testid="blur-overlay-canvas"
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 w-full h-full z-[14] ${
+                editState.blurStrokes.length > 0 ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          )}
+
+          {/* Interactive Blur Brush Drawing Layer + Cursor Ring */}
+          {activeTab === 'blur' && entry.mediaType !== 'video' && (
+            <div
+              data-testid="blur-draw-layer"
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={handleBlurPointerDown}
+              onPointerMove={handleBlurPointerMove}
+              onPointerUp={handleBlurPointerUp}
+              onPointerCancel={handleBlurPointerUp}
+              onPointerLeave={() => {
+                setBrushCursor(null);
+                handleBlurPointerUp();
+              }}
+              className="absolute inset-0 z-[29] touch-none cursor-none"
+            >
+              {brushCursor && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    left: `${brushCursor.x}px`,
+                    top: `${brushCursor.y}px`,
+                    width: `${brushCursor.diameterPx}px`,
+                    height: `${brushCursor.diameterPx}px`,
+                    transform: 'translate(-50%, -50%)',
+                  }}
+                  className={`pointer-events-none absolute rounded-full border-2 shadow-[0_0_0_1px_rgba(168,85,247,0.9)] ${
+                    blurBrushMode === 'erase'
+                      ? 'border-amber-200 bg-amber-200/15'
+                      : 'border-white bg-white/10'
+                  }`}
+                />
+              )}
+            </div>
+          )}
 
           {/* Crop dimmed outer mask (visible on crop tab always, or on other tabs when a custom crop is set) */}
           {(activeTab === 'crop' || hasCustomCrop) && (
@@ -1404,7 +1778,7 @@ export function MediaEditor({
                   transform: `translate(-50%, -50%) rotate(${ovRotation}deg)`,
                 }}
                 className={`absolute touch-none ${
-                  activeTab === 'crop'
+                  activeTab === 'crop' || activeTab === 'blur'
                     ? 'pointer-events-none z-[15] border border-transparent'
                     : isImageSelected
                       ? 'cursor-move z-[21] border-[1.5px] border-purple-500'
@@ -1427,7 +1801,7 @@ export function MediaEditor({
                   }`}
                 />
 
-                {isImageSelected && activeTab !== 'crop' && (
+                {isImageSelected && activeTab !== 'crop' && activeTab !== 'blur' && (
                   <>
                     {/* Top rotation stem + circular rotate handle */}
                     <div
@@ -1526,7 +1900,7 @@ export function MediaEditor({
                 transform: 'translate(-50%, -50%)',
               }}
               className={`absolute touch-none ${
-                activeTab === 'crop'
+                activeTab === 'crop' || activeTab === 'blur'
                   ? 'pointer-events-none z-[15] border border-transparent'
                   : isTextSelected
                     ? 'cursor-move z-[21] border-[1.5px] border-purple-500'
@@ -1555,7 +1929,7 @@ export function MediaEditor({
               </div>
 
               {/* 4 Corner Circle Resize Handles + 2 Side Vertical Pill Handles */}
-              {isTextSelected && activeTab !== 'crop' && (
+              {isTextSelected && activeTab !== 'crop' && activeTab !== 'blur' && (
                 <>
                   <button
                     type="button"
@@ -2541,6 +2915,168 @@ export function MediaEditor({
                 })}
               </div>
             </div>
+          </div>
+        )}
+
+        {activeTab === 'blur' && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-purple-100/90">
+                Blur Brush
+              </h2>
+              <span
+                data-testid="blur-stroke-count"
+                className="text-[11px] text-purple-200/60 tabular-nums"
+              >
+                {editState.blurStrokes.length}{' '}
+                {editState.blurStrokes.length === 1 ? 'stroke' : 'strokes'}
+              </span>
+            </div>
+
+            {entry.mediaType === 'video' ? (
+              <p className="text-xs text-purple-200/70 bg-white/5 border border-white/10 rounded-xl px-3 py-2.5">
+                Blur brush works on photos. Open a photo to paint blur areas.
+              </p>
+            ) : (
+              <>
+                <div className="flex flex-wrap gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setBlurBrushMode('blur')}
+                    aria-pressed={blurBrushMode === 'blur'}
+                    className={`${BLUE_PILL_BASE} px-4 h-10 gap-2 text-xs font-semibold ${
+                      blurBrushMode === 'blur'
+                        ? 'border-white ring-2 ring-sky-300/60'
+                        : 'border-white/25 opacity-85'
+                    }`}
+                  >
+                    <Paintbrush className="w-4 h-4" aria-hidden="true" />
+                    <span>Brush</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setBlurBrushMode('erase')}
+                    aria-pressed={blurBrushMode === 'erase'}
+                    className={`${BLUE_PILL_BASE} px-4 h-10 gap-2 text-xs font-semibold ${
+                      blurBrushMode === 'erase'
+                        ? 'border-white ring-2 ring-sky-300/60'
+                        : 'border-white/25 opacity-85'
+                    }`}
+                  >
+                    <Eraser className="w-4 h-4" aria-hidden="true" />
+                    <span>Erase</span>
+                  </button>
+                </div>
+
+                <div className="space-y-4 pt-3 border-t border-white/10">
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs text-purple-100/85 tabular-nums">
+                      <label htmlFor="editor-blur-size">Brush size</label>
+                      <span>{blurBrushSize}%</span>
+                    </div>
+                    <input
+                      id="editor-blur-size"
+                      type="range"
+                      min={2}
+                      max={30}
+                      step={1}
+                      value={blurBrushSize}
+                      onChange={(e) =>
+                        setBlurBrushSize(clampBlurSize(Number(e.target.value)))
+                      }
+                      className="w-full accent-blue-500 cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex justify-between text-xs text-purple-100/85 tabular-nums">
+                      <label htmlFor="editor-blur-quality">Blur quality</label>
+                      <span
+                        data-testid="blur-quality-value"
+                        className="font-semibold text-white"
+                      >
+                        {editState.blurStrength}px
+                      </span>
+                    </div>
+                    <input
+                      id="editor-blur-quality"
+                      type="range"
+                      min={4}
+                      max={48}
+                      step={1}
+                      aria-label="Blur quality"
+                      value={editState.blurStrength}
+                      onChange={(e) =>
+                        setEditState((prev) => ({
+                          ...prev,
+                          blurStrength: clampBlurStrength(Number(e.target.value)),
+                        }))
+                      }
+                      className="w-full accent-purple-500 cursor-pointer"
+                    />
+
+                    <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                      {BLUR_QUALITY_PRESETS.map((preset) => {
+                        const active = editState.blurStrength === preset.value;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              setEditState((prev) => ({
+                                ...prev,
+                                blurStrength: preset.value,
+                              }))
+                            }
+                            aria-pressed={active}
+                            className={`h-8 rounded-full border text-[11px] font-semibold transition-colors ${
+                              active
+                                ? 'bg-blue-600 border-white text-white shadow'
+                                : 'bg-white/10 hover:bg-blue-600/70 border-white/15 text-purple-50'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 pt-3 border-t border-white/10">
+                  <button
+                    type="button"
+                    disabled={editState.blurStrokes.length === 0}
+                    onClick={() =>
+                      setEditState((prev) => ({
+                        ...prev,
+                        blurStrokes: prev.blurStrokes.slice(0, -1),
+                      }))
+                    }
+                    className={`${BLUE_PILL_BASE} border-white/25 px-4 h-9 gap-1.5 text-xs font-semibold disabled:opacity-40 disabled:pointer-events-none`}
+                  >
+                    <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Undo</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={editState.blurStrokes.length === 0}
+                    onClick={() =>
+                      setEditState((prev) => ({ ...prev, blurStrokes: [] }))
+                    }
+                    className="h-9 px-4 rounded-full border border-rose-400/35 bg-rose-500/15 hover:bg-rose-500/25 text-xs font-semibold text-rose-200 transition-colors disabled:opacity-40 disabled:pointer-events-none"
+                  >
+                    Clear blur
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-purple-200/60 leading-snug">
+                  Paint over any area on the photo to blur it. Adjust Blur quality to make it stronger or softer anytime.
+                </p>
+              </>
+            )}
           </div>
         )}
       </aside>
